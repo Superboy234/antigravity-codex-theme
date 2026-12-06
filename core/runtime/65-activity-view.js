@@ -1237,7 +1237,7 @@
             clearTimeout(idleExpireTimer);
             idleExpireTimer = null;
           }
-          if (verifyNativeTimer) {
+          if (verifyNativeTimer && (!fromFinish || disposed)) {
             clearTimeout(verifyNativeTimer);
             verifyNativeTimer = null;
           }

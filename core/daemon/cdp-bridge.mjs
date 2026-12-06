@@ -184,6 +184,18 @@ export function shouldTriggerImmediateTargetDiscovery(msg, attachedTargetIds = n
   return false;
 }
 
+export function isColdStartTriggerFile(filename, portFileName = 'DevToolsActivePort') {
+  if (filename == null || filename === '') return true;
+  const base = path.basename(String(filename)).toLowerCase();
+  const expectedPort = path.basename(String(portFileName || 'DevToolsActivePort')).toLowerCase();
+  return (
+    base === expectedPort ||
+    base === 'singletonlock' ||
+    base === 'singletonsocket' ||
+    base === 'lockfile'
+  );
+}
+
 const DAEMON_EXTRA_PATTERNS = ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
 const DAEMON_PID_PREFIXES = ['ag-theme-daemon-', 'ag-codex-daemon-'];
 
@@ -382,6 +394,7 @@ export function createCdpManager({
   const skippedNonHostTargets = new Map();
   const targetMetaMap = new Map();
   const targetThemeModes = new Map();
+  const idleLaunchWatchers = new Map();
   const cdpRelaunchCtrl = customRelaunchCtrl || createCdpRelaunchController();
   const sshRemoteCtrl = createSshRemoteController();
   let isSyncing = false;
@@ -393,17 +406,94 @@ export function createCdpManager({
   let immediateDiscoveryTimer = null;
   let pendingImmediateDiscovery = false;
   let lastFrameAttachedDiscoveryMs = 0;
+  let lastLaunchWatchTriggerMs = 0;
   let closed = false;
   let lastSyncedActivityViewJson = '';
   const TARGET_DISCOVERY_INTERVAL_MS = 12500;
   const FAST_WATCH_INTERVAL_MS = 650;
   const NORMAL_SYNC_INTERVAL_MS = 2500;
   const FRAME_ATTACHED_COOLDOWN_MS = 500;
+  const LAUNCH_WATCH_COOLDOWN_MS = 250;
 
   function clearImmediateDiscoveryTimer() {
     if (immediateDiscoveryTimer) {
       clearTimeout(immediateDiscoveryTimer);
       immediateDiscoveryTimer = null;
+    }
+  }
+
+  function closeIdleLaunchWatchers() {
+    for (const entry of idleLaunchWatchers.values()) {
+      try {
+        entry.watcher.close();
+      } catch {}
+    }
+    idleLaunchWatchers.clear();
+  }
+
+  function syncIdleLaunchWatchers(activeConfig) {
+    if (runOnce || superseded || closed || !activeConfig?.enabled || attachedTargets.size > 0) {
+      closeIdleLaunchWatchers();
+      return;
+    }
+    const desired = new Map();
+    for (const ep of activeConfig.endpoints || []) {
+      if (!ep?.portFile || ep.channelInstalled === false) continue;
+      const dir = path.dirname(ep.portFile);
+      if (!dir) continue;
+      let portNames = desired.get(dir);
+      if (!portNames) {
+        portNames = new Set();
+        desired.set(dir, portNames);
+      }
+      portNames.add(path.basename(ep.portFile));
+    }
+
+    for (const [dir, entry] of idleLaunchWatchers.entries()) {
+      if (!desired.has(dir)) {
+        try {
+          entry.watcher.close();
+        } catch {}
+        idleLaunchWatchers.delete(dir);
+      }
+    }
+
+    for (const [dir, portNames] of desired.entries()) {
+      const existing = idleLaunchWatchers.get(dir);
+      if (existing) {
+        existing.portNames = portNames;
+        continue;
+      }
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const entry = { watcher: null, portNames };
+        const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (runOnce || superseded || closed || attachedTargets.size > 0) return;
+          let matched = false;
+          for (const portName of entry.portNames) {
+            if (isColdStartTriggerFile(filename, portName)) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) return;
+          const nowMs = Date.now();
+          const minGapMs = filename ? LAUNCH_WATCH_COOLDOWN_MS : 1500;
+          if (nowMs - lastLaunchWatchTriggerMs < minGapMs) return;
+          lastLaunchWatchTriggerMs = nowMs;
+          scheduleImmediateTargetDiscovery(20);
+        });
+        watcher.on('error', () => {
+          if (idleLaunchWatchers.get(dir) === entry) {
+            idleLaunchWatchers.delete(dir);
+          }
+          try {
+            watcher.close();
+          } catch {}
+        });
+        entry.watcher = watcher;
+        idleLaunchWatchers.set(dir, entry);
+      } catch {}
     }
   }
 
@@ -1329,6 +1419,7 @@ export function createCdpManager({
           targetThemeModes.delete(target.id);
           if (wasAttached && hadAttachedTarget && attachedTargets.size === 0 && !runOnce && !superseded) {
             triggerFastWatch(30000);
+            syncIdleLaunchWatchers(bundleCtrl.getState().activeConfig);
           }
           finishAttach(false);
         };
@@ -1561,6 +1652,7 @@ export function createCdpManager({
       }
     } finally {
       isSyncing = false;
+      syncIdleLaunchWatchers(bundleCtrl.getState().activeConfig);
       if (pendingImmediateDiscovery && !runOnce && !superseded && !closed) {
         pendingImmediateDiscovery = false;
         lastTargetDiscoveryMs = 0;
@@ -1573,6 +1665,7 @@ export function createCdpManager({
     closed = true;
     pendingImmediateDiscovery = false;
     clearImmediateDiscoveryTimer();
+    closeIdleLaunchWatchers();
     if (promptSuggester && typeof promptSuggester.stop === 'function') {
       promptSuggester.stop({ terminateAll: true });
     }

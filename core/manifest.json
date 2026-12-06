@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "minNodeVersion": "22.13.0",
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
@@ -13,8 +13,8 @@
       "bytes": 10497
     },
     "daemon/cdp-bridge.mjs": {
-      "sha256": "c55bd75fe3b26ce9ab2dade6d8c42b838353116d5a54ae523dba0e19620a0133",
-      "bytes": 65649
+      "sha256": "514293223360f9cb39b01677296ff0f33cedc01b2093e5cb8ce87faba78855f2",
+      "bytes": 68744
     },
     "daemon/cdp-relaunch.mjs": {
       "sha256": "a26fbdc61ea7ec95871e1d7ce1b25b78c3ecfcdbcc677cadbd3d59108897d8e3",
@@ -25,7 +25,7 @@
       "bytes": 2123
     },
     "daemon/paths.mjs": {
-      "sha256": "1ae4b28454b9393dd403e437558067a514d601171b839977dc37660dcddafd80",
+      "sha256": "f2a185317bacce30ebf2353d543ce8da9506c88ca870384c3c87659cdad73bdf",
       "bytes": 29017
     },
     "daemon/prompt-suggest.mjs": {
@@ -57,11 +57,11 @@
       "bytes": 45676
     },
     "i18n.json": {
-      "sha256": "eb7c8a97d24cce5f160f15fc619927a2b0ebf19dbeb4ae27feff9e1e0d8efd1c",
-      "bytes": 150464
+      "sha256": "004fd6887ef45b1768a64299f18269478d5b7ef08c95e611456b6c05b13e5b89",
+      "bytes": 151937
     },
     "installer/cdp-launch.mjs": {
-      "sha256": "be9381fd4a53f9c2f769238b44284a833fd8674c03b9c841083e10fe476e66a5",
+      "sha256": "02066d5293291d011844884a35bad40a00e7b994659ad8d09fc42b196c067928",
       "bytes": 28826
     },
     "installer/env.mjs": {
@@ -81,7 +81,7 @@
       "bytes": 21703
     },
     "runtime/00-head.js": {
-      "sha256": "ca8a3613752892d2aa3324b443c612db85f444609d6b72ee848795afd1a2df6f",
+      "sha256": "01bef58ff87a05cd739e068eff4d224f812cc9febb84aeb7adb2aff1579a4398",
       "bytes": 20908
     },
     "runtime/10-guards.js": {
@@ -113,8 +113,8 @@
       "bytes": 73863
     },
     "runtime/65-activity-view.js": {
-      "sha256": "e7a31422aba8137e8229e04dc459eeac4c60a7aa82472858b4f14c0ce2341dd9",
-      "bytes": 120749
+      "sha256": "1b2225028e1b41abf4570cb13e749bd2622f04d324cde72121fd394096be4c20",
+      "bytes": 120778
     },
     "runtime/68-usage-analytics.js": {
       "sha256": "ca9a90fc2dec3452fb1500826441dbb8d78ff666cf49a293c305aea5cdfa0bff",

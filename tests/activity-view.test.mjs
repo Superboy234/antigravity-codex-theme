@@ -2908,6 +2908,8 @@ test('PR #34 review fixes: capture keydown ignores rename input, IME Escape/Ente
   const winListeners = new Map();
   const observers = [];
   const navigated = [];
+  const timers = new Map();
+  let nextTimerId = 1;
 
   function makeEl(tag, id = '') {
     const attrs = new Map();
@@ -3080,8 +3082,12 @@ test('PR #34 review fixes: capture keydown ignores rename input, IME Escape/Ente
       disconnect() { this.target = null; }
     },
     Intl,
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 1,
     clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
@@ -3209,6 +3215,22 @@ test('PR #34 review fixes: capture keydown ignores rename input, IME Escape/Ente
   };
   for (const sub of storeSubs) sub();
   assert.ok(panel.innerHTML.includes('Updated After Reopen'), 'renderNow() must work normally after closing during rename');
+
+  // 6. finishRename() must NOT prematurely cancel the 60ms verifyNativeTimer unmount fallback
+  nativeEventsA.length = 0;
+  timers.clear();
+  panel.dispatch('contextmenu', { clientX: 100, clientY: 120, target: liveCardA });
+  observers.findLast((o) => o.target === nativeRowA).cb();
+  const proxyInput2 = cardTopA.children.find((c) => c.tagName === 'INPUT');
+  assert.ok(proxyInput2, 'Second rename proxy input should mount');
+  proxyInput2.value = 'Checked Title';
+  proxyInput2.dispatch('input');
+  proxyInput2.dispatch('keydown', { key: 'Enter', code: 'Enter', isComposing: false });
+  const verifyEntry = Array.from(timers.values()).find((t) => t.delay === 60);
+  assert.ok(verifyEntry, '60ms native unmount check timer must survive finishRename()');
+  assert.equal(nativeEventsA.some((e) => e.type === 'blur'), false, 'Fallback blur should wait for 60ms check');
+  verifyEntry.fn();
+  assert.ok(nativeEventsA.some((e) => e.type === 'blur'), '60ms check must dispatch fallback blur if native input is still mounted');
 
   for (const fn of sandbox.__ag_cleanup_fns) fn();
 });

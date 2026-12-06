@@ -2373,5 +2373,21 @@
   "Available in Cloud": "云端可用",
   "Uses your local files and tools. Schedules only.": "使用您的本地文件与工具，仅支持定时计划。",
   "Runs even when your computer is off. Schedules and events.": "即使电脑关机也能运行，支持定时计划与事件触发。",
-  "Runs even when your computer is off. Schedules only.": "即使电脑关机也能运行，仅支持定时计划。"
+  "Runs even when your computer is off. Schedules only.": "即使电脑关机也能运行，仅支持定时计划。",
+  "Fork in Current Folder": "在当前文件夹中分叉",
+  "Fork in New Git Worktree": "在新建 Git Worktree 中分叉",
+  "Creates a git worktree of this repository, with a working copy of its own.": "为此仓库创建一个 Git Worktree，并提供独立的工作副本。",
+  "Creating git worktree for the forked conversation...": "正在为分叉对话创建 Git Worktree...",
+  "Creating worktree for the forked conversation...": "正在为分叉对话创建 Worktree...",
+  "Creating workspace for the forked conversation...": "正在为分叉对话创建工作区...",
+  "Creating the forked conversation...": "正在创建分叉对话...",
+  "Creating Fork...": "正在创建分叉...",
+  "The server returned no conversation to fork into.": "服务端未返回可供分叉的目标对话。",
+  "Run in a new git worktree": "在新建 Git Worktree 中运行",
+  "Continue in Current Workspace": "在当前工作区中继续",
+  "Continue in Shared Workspace": "在共享工作区中继续",
+  "Continue in New Workspace": "在新工作区中继续",
+  "Cannot continue as a new conversation during Battle Mode — end the battle first": "对战模式下无法继续为新对话——请先结束对战",
+  "Cannot continue a subagent's side question as a new conversation": "无法将子智能体的旁路提问继续为新对话",
+  "Cannot continue as a new conversation while side question is running": "旁路提问运行期间无法继续为新对话"
 }
