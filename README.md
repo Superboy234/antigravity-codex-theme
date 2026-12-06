@@ -302,3 +302,14 @@ antigravity-codex-theme/
 `antigravity-codex-theme` brings Codex light & dark themes, custom local fonts (local font discovery for global or split UI / Chat / Code scopes), Chinese UI / Swarm Board / Electron native context menu localization (`2,300+` entries), and `5h`/`7d` model quota display (independent sidebar and panel toggles, 6×6 styles, paused `5h` display, and single-click jump to analytics) to Google Antigravity (`2.30.x` – `2.38.0+`) without modifying the application bundle.
 
 It also includes an embedded **Settings → Codex Theme** panel with live self-updates, multi-pane live session telemetry (adaptive wrapping, split-screen tracking, and optional read-only SSH Remote), plus optional **Usage & Analytics** (usage for the local machine or a configured SSH host, trend & `tok/s` speed charts, 7×24 / 26w heatmaps, breakdown charts, and paginated per-request logs), **Sidebar Activity View** (`Opt+Cmd+U` / `Ctrl+Alt+U`, with intra-section drag reordering and inline rename), and **Prompt Suggestions**. Built as 42 modules with 196 `node:test` unit tests (Node.js `>= 22.13.0`, macOS / Windows / Linux, MIT License).
+
+## Star History
+
+<a href="https://www.star-history.com/?type=date&repos=nkjdslcvanv%2Fantigravity-codex-theme">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=nkjdslcvanv%2Fantigravity-codex-theme&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=nkjdslcvanv%2Fantigravity-codex-theme&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=nkjdslcvanv%2Fantigravity-codex-theme&type=date&legend=top-left" />
+  </picture>
+</a>
+
