@@ -113,8 +113,8 @@
       "bytes": 73863
     },
     "runtime/65-activity-view.js": {
-      "sha256": "4654aff4553c24778f11cd01e037173d92c4ae8b95862ff2705641d5a23f0cf5",
-      "bytes": 94647
+      "sha256": "e7a31422aba8137e8229e04dc459eeac4c60a7aa82472858b4f14c0ce2341dd9",
+      "bytes": 120749
     },
     "runtime/68-usage-analytics.js": {
       "sha256": "ca9a90fc2dec3452fb1500826441dbb8d78ff666cf49a293c305aea5cdfa0bff",
@@ -157,8 +157,8 @@
       "bytes": 12778
     },
     "styles/38-activity-view.css": {
-      "sha256": "f70b7efe7abc55fa077feca9e4a576bf9db69140f76fd4c7a4a7417ec37e3ded",
-      "bytes": 17234
+      "sha256": "a0ed578b394401ac23c1bc2a6404e5d2382344e4a847593dd0f90dc73dda7aa1",
+      "bytes": 19449
     },
     "styles/40-prompt-suggestions.css": {
       "sha256": "e0c9a7d7e146e2771fd8c93dd8ccf8c6e7d9d8114743508b3712b2be77fe9206",
