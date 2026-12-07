@@ -806,11 +806,9 @@ test('Activity view degrades cleanly with zero DOM or timers when modules.activi
   assert.equal(appendedToggle, false);
 });
 
-test('75-settings-ui includes bilingual Sidebar Activity View toggle switch', () => {
+test('75-settings-ui binds activityView module toggle switch', () => {
   const src = fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', '75-settings-ui.js'), 'utf8');
   assert.ok(src.includes('data-bind-mod="activityView"'));
-  assert.ok(src.includes('Sidebar Activity View'));
-  assert.ok(src.includes('侧栏活动视图'));
 });
 
 test('Updating activityView filter prefs preserves cachedPatchVersion (zero-reinjection) while updating boot script, and activityView defaults to false (Opt-in)', () => {

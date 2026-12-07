@@ -606,6 +606,73 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   background-color: var(--ag-s-err);
 }
 
+#ag-settings-pane .ag-s-agy-notice {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background-color: var(--ag-s-surface);
+  border: 1px solid var(--ag-s-border);
+  border-left: 3px solid var(--ag-s-err);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#ag-settings-pane .ag-s-agy-notice-text {
+  font-size: 12px !important;
+  line-height: 18px !important;
+  color: var(--ag-s-fg-2) !important;
+}
+
+#ag-settings-pane .ag-s-agy-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background-color: var(--ag-s-card);
+  border: 1px solid var(--ag-s-hairline);
+}
+
+#ag-settings-pane .ag-s-agy-cmd {
+  font-family: var(--ag-s-mono) !important;
+  font-size: 11px !important;
+  line-height: 16px !important;
+  color: var(--ag-s-fg) !important;
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+  min-width: 0;
+  flex: 1;
+}
+
+#ag-settings-pane .ag-s-agy-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#ag-settings-pane .ag-s-agy-link {
+  font-size: 12px !important;
+  line-height: 17px !important;
+  color: var(--ag-s-focus) !important;
+  text-decoration: none;
+}
+
+#ag-settings-pane .ag-s-agy-link:hover {
+  text-decoration: underline;
+}
+
+#ag-settings-pane .ag-s-btn-compact {
+  padding: 3px 10px !important;
+  font-size: 11px !important;
+  line-height: 16px !important;
+  flex-shrink: 0;
+}
+
 @keyframes agSettingsPulseDot {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }

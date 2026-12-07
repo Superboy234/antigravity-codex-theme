@@ -145,6 +145,8 @@
       let saveBadgeTimer = null;
       let applyTimeoutTimer = null;
       let hoverSwitchTimer = null;
+      let agyCopyTimer = null;
+      let agyCmdCopied = false;
       let lastSubAnchorBtn = null;
       let hoveredFamilyKey = '';
       let addingHost = false;
@@ -466,6 +468,15 @@
             agyWarming: '预热中…',
             agyReady: 'agy 就绪',
             agyMissing: '未检测到 agy',
+            agyMissingDescPre: '此功能依赖 Antigravity CLI（',
+            agyMissingDescMid: '）。安装后请在终端运行一次 ',
+            agyMissingDescPost: ' 完成首次登录，或通过环境变量 ',
+            agyMissingDescEnd: ' 指定路径。',
+            agyCopyCmd: '复制命令',
+            agyCopied: '已复制',
+            agyRecheck: '重新检测',
+            agyRechecking: '检测中…',
+            agyInstallDocs: '安装文档',
             suggestModelLbl: '预测模型',
             suggestModelDescPre: '由 ',
             suggestModelDescPost: ' 自动按模型与档位分组，推荐 Gemini 3.8 Flash Low',
@@ -591,6 +602,15 @@
           agyWarming: 'Warming up…',
           agyReady: 'agy Ready',
           agyMissing: 'agy not found',
+          agyMissingDescPre: 'Requires Antigravity CLI (',
+          agyMissingDescMid: '). After installing, run ',
+          agyMissingDescPost: ' once in your terminal to sign in, or set ',
+          agyMissingDescEnd: '.',
+          agyCopyCmd: 'Copy',
+          agyCopied: 'Copied',
+          agyRecheck: 'Re-detect',
+          agyRechecking: 'Checking…',
+          agyInstallDocs: 'Install docs',
           suggestModelLbl: 'Suggestion Model',
           suggestModelDescPre: 'Grouped automatically from ',
           suggestModelDescPost: '; Gemini 3.8 Flash Low recommended',
@@ -980,11 +1000,52 @@
         }, 1500);
       }
 
+      const AGY_DOCS_URL = 'https://antigravity.google/docs/getting-started';
+
+      function getAgyInstallCommand() {
+        const plat = String(boot.platform || (typeof navigator !== 'undefined' ? navigator.platform : '') || '');
+        return /^win/i.test(plat)
+          ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+          : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+      }
+
+      async function copyTextToClipboard(text) {
+        if (!text) return false;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch {}
+        try {
+          if (document.body && typeof document.execCommand === 'function') {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            ta.style.pointerEvents = 'none';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = Boolean(document.execCommand('copy'));
+            ta.remove();
+            return ok;
+          }
+        } catch {}
+        return false;
+      }
+
       function updateRefreshSpin() {
         const icon = document.getElementById('ag-s-refresh-icon');
         if (icon) icon.classList.toggle('ag-s-spin', Boolean(refreshingModels));
         const hdrIcon = document.getElementById('ag-s-manual-refresh-icon');
         if (hdrIcon) hdrIcon.classList.toggle('ag-s-spin', Boolean(refreshingAll));
+        const recheckBtn = document.getElementById('ag-s-recheck-agy');
+        if (recheckBtn) {
+          const s = copy();
+          recheckBtn.disabled = Boolean(refreshingModels);
+          recheckBtn.textContent = refreshingModels ? s.agyRechecking : s.agyRecheck;
+        }
       }
 
       function hideModelMenus({ restoreFocus = false, fromPointer = false } = {}) {
@@ -1937,13 +1998,14 @@
         const selInfo = findSelectedModelInfo(cfg.promptSuggestionModel);
         const savedActive = Boolean(window.__ag_settings_saved_until && Date.now() < window.__ag_settings_saved_until);
 
+        const agyMissing = uiState.agyStatus.available === false;
         let workerStatus = 'idle';
         let workerLabel = s.agyIdle;
-        if (psOn) {
-          if (uiState.agyStatus.available === false) {
-            workerStatus = 'missing';
-            workerLabel = s.agyMissing;
-          } else if (uiState.agyStatus.warmed) {
+        if (agyMissing) {
+          workerStatus = 'missing';
+          workerLabel = s.agyMissing;
+        } else if (psOn) {
+          if (uiState.agyStatus.warmed) {
             workerStatus = 'ready';
             workerLabel = s.agyReady;
           } else {
@@ -1951,6 +2013,7 @@
             workerLabel = s.agyWarming;
           }
         }
+        const agyInstallCmd = getAgyInstallCommand();
 
         const prevScroll = pane.scrollTop || window.__ag_settings_scroll_top || 0;
 
@@ -2401,6 +2464,39 @@
           (psOn ? 'checked' : '') +
           ' />' +
           '</div>' +
+          (psOn && agyMissing
+            ? '<div id="ag-s-agy-missing-banner" class="ag-s-agy-notice" role="status">' +
+              '<div class="ag-s-agy-notice-text">' +
+              escHtml(s.agyMissingDescPre) +
+              '<span class="ag-s-mono">agy</span>' +
+              escHtml(s.agyMissingDescMid) +
+              '<span class="ag-s-mono">agy</span>' +
+              escHtml(s.agyMissingDescPost) +
+              '<span class="ag-s-mono">AGY_BIN</span>' +
+              escHtml(s.agyMissingDescEnd) +
+              '</div>' +
+              '<div class="ag-s-agy-cmd-row">' +
+              '<code class="ag-s-agy-cmd">' +
+              escHtml(agyInstallCmd) +
+              '</code>' +
+              '<button type="button" id="ag-s-copy-agy-cmd" class="ag-s-btn-secondary ag-s-btn-compact">' +
+              escHtml(agyCmdCopied ? s.agyCopied : s.agyCopyCmd) +
+              '</button>' +
+              '</div>' +
+              '<div class="ag-s-agy-actions">' +
+              '<a id="ag-s-link-agy-docs" class="ag-s-agy-link" href="' +
+              AGY_DOCS_URL +
+              '" target="_blank" rel="noopener noreferrer" data-ext-link="agyDocs">' +
+              escHtml(s.agyInstallDocs) +
+              ' ↗</a>' +
+              '<button type="button" id="ag-s-recheck-agy" class="ag-s-btn-secondary ag-s-btn-compact"' +
+              (refreshingModels ? ' disabled' : '') +
+              '>' +
+              escHtml(refreshingModels ? s.agyRechecking : s.agyRecheck) +
+              '</button>' +
+              '</div>' +
+              '</div>'
+            : '') +
           '<div class="ag-s-subrow"' +
           (psOn ? '' : ' hidden') +
           '>' +
@@ -2688,6 +2784,38 @@
             ev.preventDefault();
             ev.stopPropagation();
             fetchSettingsState({ includeModels: true, refreshModels: true });
+            return;
+          }
+
+          const recheckAgyBtn = ev.target && ev.target.closest ? ev.target.closest('#ag-s-recheck-agy') : null;
+          if (recheckAgyBtn) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!refreshingModels) {
+              fetchSettingsState({ includeModels: true, refreshModels: true });
+            }
+            return;
+          }
+
+          const copyAgyBtn = ev.target && ev.target.closest ? ev.target.closest('#ag-s-copy-agy-cmd') : null;
+          if (copyAgyBtn) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const cmd = getAgyInstallCommand();
+            void copyTextToClipboard(cmd).then((ok) => {
+              if (disposed || !ok) return;
+              agyCmdCopied = true;
+              const liveBtn = document.getElementById('ag-s-copy-agy-cmd');
+              if (liveBtn) liveBtn.textContent = copy().agyCopied;
+              if (agyCopyTimer) clearTimeout(agyCopyTimer);
+              agyCopyTimer = setTimeout(() => {
+                agyCopyTimer = null;
+                agyCmdCopied = false;
+                if (disposed) return;
+                const btnAfter = document.getElementById('ag-s-copy-agy-cmd');
+                if (btnAfter) btnAfter.textContent = copy().agyCopyCmd;
+              }, 1600);
+            });
             return;
           }
 
@@ -3034,6 +3162,7 @@
           if (saveBadgeTimer) clearTimeout(saveBadgeTimer);
           if (applyTimeoutTimer) clearTimeout(applyTimeoutTimer);
           if (hoverSwitchTimer) clearTimeout(hoverSwitchTimer);
+          if (agyCopyTimer) clearTimeout(agyCopyTimer);
           if (observer) observer.disconnect();
           document.removeEventListener('click', onDocClick, true);
           if (activeSidebar && boundSidebarClick) {

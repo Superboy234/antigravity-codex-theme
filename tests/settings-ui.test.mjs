@@ -179,7 +179,7 @@ test('sanitizeConfigPatch validates whitelisted fields and preserves untouched c
   assert.equal(rejected.promptSuggestionModel, 'gemini-4-neon-xhigh');
 });
 
-test('openAllowlistedExternalLink only opens hardcoded github and feedback URLs', () => {
+test('openAllowlistedExternalLink only opens hardcoded github, feedback, and agyDocs URLs', () => {
   const calls = [];
   const fakeExec = (cmd, args) => calls.push({ cmd, args });
 
@@ -196,11 +196,16 @@ test('openAllowlistedExternalLink only opens hardcoded github and feedback URLs'
     args: ['url.dll,FileProtocolHandler', ALLOWED_EXTERNAL_LINKS.feedback]
   });
 
+  const docs = openAllowlistedExternalLink('agyDocs', { execFileFn: fakeExec, platform: 'linux' });
+  assert.equal(docs.ok, true);
+  assert.equal(docs.url, ALLOWED_EXTERNAL_LINKS.agyDocs);
+  assert.deepEqual(calls[2], { cmd: 'xdg-open', args: [ALLOWED_EXTERNAL_LINKS.agyDocs] });
+
   for (const bad of ['https://evil.example', 'toString', '__proto__', '']) {
     const res = openAllowlistedExternalLink(bad, { execFileFn: fakeExec, platform: 'darwin' });
     assert.equal(res.ok, false);
   }
-  assert.equal(calls.length, 2, 'non-allowlisted keys must never invoke OS launcher');
+  assert.equal(calls.length, 3, 'non-allowlisted keys must never invoke OS launcher');
 });
 
 test('60-i18n-engine translates dynamic quota-exhausted banners while preserving model names', () => {
@@ -1048,6 +1053,9 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
     },
     __agGetSettingsState: (raw) => {
       bindingCalls.push({ name: '__agGetSettingsState', payload: JSON.parse(raw) });
+    },
+    __agOpenExternalUrl: (raw) => {
+      bindingCalls.push({ name: '__agOpenExternalUrl', payload: JSON.parse(raw) });
     }
   };
   sandbox.window = sandbox;
@@ -1055,7 +1063,7 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
   vm.createContext(sandbox);
 
   const mount = (bootVersion, opts = {}) => {
-    const { coreHash = '', daemonBootId = '', enabled = true, modules = {} } = opts;
+    const { coreHash = '', daemonBootId = '', enabled = true, modules = {}, platform = 'darwin' } = opts;
     const mergedMods = Object.assign(
       { theme: false, i18n: false, metrics: false, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
       modules
@@ -1064,7 +1072,7 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
       version: bootVersion,
       coreHash,
       daemonBootId,
-      platform: 'darwin',
+      platform,
       enabled,
       cssText: '',
       customCss: '',
@@ -1692,6 +1700,119 @@ test('75-settings-ui groups settings by domain and hides dependent sub-options f
   h.clickInPane('#ag-s-fonts-toggle');
   assert.match(h.getPaneHtml(), /id="ag-s-fonts-toggle"[^>]*aria-expanded="true"/, 'Clicking toggle expands typography panel');
   h.cleanup();
+});
+
+test('75-settings-ui shows missing agy CLI pill when OFF and platform install notice with copy, docs link & re-detect when ON', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+  // 1. macOS + ZH UI: switch OFF + available:false -> missing pill, banner hidden
+  const hZh = createSettingsUiHarness();
+  const copied = [];
+  hZh.sandbox.navigator.clipboard = {
+    writeText: async (txt) => {
+      copied.push(txt);
+    }
+  };
+  hZh.mount('1.5.3-stable-agy-zh', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: false }
+  });
+  const initReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(initReq);
+  hZh.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: false } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  let html = hZh.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="missing">[\s\S]*?未检测到 agy/);
+  assert.doesNotMatch(html, /id="ag-s-agy-missing-banner"/, 'Install notice stays collapsed while promptSuggestions is OFF');
+  assert.doesNotMatch(html, /id="ag-s-sw-suggest"[^>]*disabled/, 'Switch must remain toggleable even when agy is missing');
+
+  // 2. Toggle switch ON + available:false -> expanded install banner with macOS/Linux command, copy, docs link & re-detect
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-manual-refresh');
+  const onReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(onReq);
+  hZh.sandbox.__ag_on_settings_state(onReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  html = hZh.getPaneHtml();
+  assert.match(html, /id="ag-s-agy-missing-banner"/);
+  assert.ok(html.includes('curl -fsSL https://antigravity.google/cli/install.sh | bash'));
+  assert.ok(html.includes('AGY_BIN'));
+  assert.ok(html.includes('data-ext-link="agyDocs"'));
+  assert.ok(html.includes('https://antigravity.google/docs/getting-started'));
+
+  // Copy command button writes exact command and arms 1600ms reset timer
+  hZh.clickInPane('#ag-s-copy-agy-cmd');
+  await flushMicrotasks();
+  assert.deepEqual(copied, ['curl -fsSL https://antigravity.google/cli/install.sh | bash']);
+  assert.ok(
+    Array.from(hZh.activeTimers.values()).some((t) => t.ms === 1600),
+    'Copy feedback should arm a 1600ms reset timer'
+  );
+
+  // Docs link routes through allowlisted __agOpenExternalUrl binding
+  const pane = hZh.sandbox.document.getElementById('ag-settings-pane');
+  pane.dispatch('click', {
+    preventDefault() {},
+    stopPropagation() {},
+    detail: 1,
+    target: {
+      closest: (sel) => (sel === 'a[data-ext-link]' ? { getAttribute: (k) => (k === 'data-ext-link' ? 'agyDocs' : null) } : null)
+    }
+  });
+  const extCall = hZh.bindingCalls.find((c) => c.name === '__agOpenExternalUrl');
+  assert.deepEqual(extCall?.payload, { key: 'agyDocs' });
+
+  // Re-detect sends { includeModels: true, refreshModels: true } and clears banner when available becomes true
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-recheck-agy');
+  const recheckCall = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(recheckCall?.payload?.includeModels, true);
+  assert.equal(recheckCall?.payload?.refreshModels, true);
+  hZh.sandbox.__ag_on_settings_state(recheckCall.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: true, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  html = hZh.getPaneHtml();
+  assert.doesNotMatch(html, /id="ag-s-agy-missing-banner"/, 'Banner must vanish once agy is detected');
+  assert.match(html, /class="ag-s-worker-pill" data-status="warming">[\s\S]*?预热中…/);
+
+  // Cleanup cancels copy feedback timer without leaks
+  hZh.cleanup();
+  assert.ok(
+    hZh.clearedTimers.some((t) => t.ms === 1600),
+    'cleanup must clear pending agyCopyTimer'
+  );
+
+  // 3. Windows + EN UI: renders PowerShell install command and English copy
+  const hWin = createSettingsUiHarness();
+  hWin.mount('1.5.3-stable-agy-win', {
+    platform: 'win32',
+    modules: { i18n: false, promptSuggestions: true }
+  });
+  const winReq = hWin.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hWin.sandbox.__ag_on_settings_state(winReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: false, promptSuggestions: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  const winHtml = hWin.getPaneHtml();
+  assert.match(winHtml, /id="ag-s-agy-missing-banner"/);
+  assert.ok(winHtml.includes('irm https://antigravity.google/cli/install.ps1 | iex'));
+  assert.ok(winHtml.includes('Requires Antigravity CLI'));
+  assert.ok(winHtml.includes('Re-detect'));
+  assert.ok(winHtml.includes('Install docs'));
+  hWin.cleanup();
 });
 
 test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and clears __ag_on_route_change (Global-A)', () => {

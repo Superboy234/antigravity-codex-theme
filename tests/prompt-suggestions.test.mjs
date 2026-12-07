@@ -4,6 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
@@ -12,8 +14,10 @@ import {
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
   buildPromptSuggestionPrompt,
   cleanPromptSuggestionText,
-  createPromptSuggestionEngine
+  createPromptSuggestionEngine,
+  resolveAgyCliBinary
 } from '../core/daemon/prompt-suggest.mjs';
+import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -1979,4 +1983,411 @@ test('bilingual kbd.title switches between Chinese and English based on MODULES.
   assert.ok(kbdEn);
   assert.equal(kbdEn.title, 'Press Tab or → to accept suggestion');
   for (const fn of hEn.window.__ag_cleanup_fns) fn();
+});
+
+test('Issue #36: agy missing-bin negative cache respects short TTL, bypasses on explicit refresh, and clears positive cache on ENOENT', async () => {
+  let fakeNow = 1000;
+  let installedBin = '';
+  let resolveCalls = 0;
+  const spawned = [];
+  let execErr = null;
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true }, promptSuggestionModel: 'gemini-3.8-flash-low' }),
+    resolveBin: () => {
+      resolveCalls += 1;
+      return installedBin;
+    },
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    execFileImpl: async () => {
+      if (execErr) throw execErr;
+      return { stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' };
+    },
+    missingBinTtlMs: 10000,
+    now: () => fakeNow
+  });
+
+  // 1. Daemon starts before agy is installed -> cached missing within TTL (no repeated spawnSync on 2.5s polls)
+  assert.equal(engine.getStatus().available, false);
+  assert.equal(resolveCalls, 1);
+  fakeNow += 2500;
+  engine.syncState();
+  assert.equal(resolveCalls, 1, 'Background syncState within negative TTL must not re-probe');
+  assert.equal(spawned.length, 0);
+
+  // 2. User installs agy -> explicit refreshBin/getStatus({ refresh: true }) detects immediately without waiting for TTL
+  installedBin = '/opt/homebrew/bin/agy';
+  fakeNow += 500;
+  assert.equal(engine.getStatus({ refresh: true }).available, true);
+  assert.equal(resolveCalls, 2);
+
+  // 3. Re-test automatic TTL expiry when agy appears later during background syncState()
+  installedBin = '';
+  assert.equal(engine.getStatus({ refresh: true }).available, false);
+  assert.equal(resolveCalls, 3);
+  installedBin = '/opt/homebrew/bin/agy';
+  fakeNow += 10000;
+  engine.syncState();
+  assert.equal(resolveCalls, 4, 'Negative cache must expire automatically after missingBinTtlMs');
+  assert.equal(spawned.length, 1);
+  engine.stop();
+  spawned[0].finishExit(0, 'SIGTERM');
+
+  // 4. Positive cache invalidates when listModels hits ENOENT (agy uninstalled while daemon running)
+  installedBin = '';
+  execErr = Object.assign(new Error('spawn /opt/homebrew/bin/agy ENOENT'), { code: 'ENOENT' });
+  const mRes = await engine.listModels({ force: false });
+  assert.equal(mRes.available, false);
+  assert.equal(engine.getStatus().available, false);
+});
+
+test('Issue #36: __agGetSettingsState re-probes missing agy and reads agyStatus after listModels', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-agy-status-36-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  let targetList = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list' || req.url === '/json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(targetList));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+  targetList = [
+    {
+      id: 'HOST_SETTINGS_36',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${port}/c/test`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_SETTINGS_36`
+    }
+  ];
+
+  const OrigWebSocket = globalThis.WebSocket;
+  let activeWs = null;
+  const settingsReplies = [];
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 1;
+      activeWs = this;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('__isHost')) {
+          queueMicrotask(() => {
+            this.dispatchEvent(
+              new MessageEvent('message', {
+                data: JSON.stringify({
+                  id: msg.id,
+                  result: { result: { value: { __isHost: true, hasSidebar: true, hasInput: true } } }
+                })
+              })
+            );
+          });
+          return;
+        }
+        const m = expr.match(/window\.__ag_on_settings_state\("([^"]+)",\s*(\{[\s\S]*\})\);/);
+        if (m) {
+          settingsReplies.push({ reqId: m[1], payload: JSON.parse(m[2]) });
+        }
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { result: { value: true } } }) })
+        );
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+
+  let manager = null;
+  try {
+    let installedBin = '';
+    let resolveCalls = 0;
+    const callOrder = [];
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => ({ enabled: true, modules: { promptSuggestions: false }, promptSuggestionModel: 'gemini-3.8-flash-low' }),
+      resolveBin: () => {
+        resolveCalls += 1;
+        return installedBin;
+      },
+      execFileImpl: async () => ({ stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' }),
+      missingBinTtlMs: 60000
+    });
+    const trackedSuggester = {
+      ...engine,
+      getStatus(opts) {
+        callOrder.push(`getStatus:${Boolean(opts?.refresh)}`);
+        return engine.getStatus(opts);
+      },
+      async listModels(opts) {
+        callOrder.push(`listModels:${Boolean(opts?.force)}`);
+        return await engine.listModels(opts);
+      }
+    };
+
+    // Prime negative cache BEFORE agy is installed
+    assert.equal(engine.getStatus().available, false);
+    assert.equal(resolveCalls, 1);
+
+    const activeConfig = {
+      enabled: true,
+      channel: 'stable',
+      preset: 'codex-pure-white',
+      allowedOrigins: ['https://127.0.0.1'],
+      modules: { theme: true, i18n: false, metrics: false, promptSuggestions: false },
+      endpoints: [
+        {
+          channel: 'stable',
+          portFile,
+          lsLogFile: path.join(tmpDir, 'ls.log'),
+          fallbackPort: 0,
+          channelInstalled: true,
+          conversationsDir: path.join(tmpDir, 'conversations')
+        }
+      ]
+    };
+    manager = createCdpManager({
+      bundleCtrl: {
+        rebuildBundleIfNeeded: () => false,
+        getState: () => ({ activeConfig, cachedInjectScript: 'void 0;', cachedPatchVersion: '1.5.2-test' })
+      },
+      metricsReader: null,
+      promptSuggester: trackedSuggester,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+    await manager.sync();
+    assert.ok(activeWs);
+
+    // User installs agy, then clicks refresh models -> single re-probe, listModels runs BEFORE final getStatus, agyStatus.available === true on FIRST reply!
+    installedBin = '/opt/homebrew/bin/agy';
+    callOrder.length = 0;
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-refresh', includeModels: true, refreshModels: true })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(settingsReplies[0].payload.modelsInfo.available, true);
+    assert.equal(resolveCalls, 2, 'refreshModels: true must probe resolveBin only once');
+    assert.deepEqual(callOrder, ['listModels:true', 'getStatus:false']);
+
+    // Re-prime negative cache, install agy, then open Settings normally (refreshModels: false) -> still detects immediately on first open!
+    installedBin = '';
+    assert.equal(engine.getStatus({ refresh: true }).available, false);
+    installedBin = '/opt/homebrew/bin/agy';
+    settingsReplies.length = 0;
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-open', includeModels: true, refreshModels: false })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(settingsReplies[0].payload.modelsInfo.available, true);
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveAgyCliBinary detects Windows %LOCALAPPDATA%\\agy\\bin default installer path (.exe and .cmd)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-win-agy-'));
+  try {
+    const fakeHome = path.join(tmpDir, 'home');
+    const fakeLocalAppData = path.join(tmpDir, 'AppDataLocal');
+    const agyBinDir = path.join(fakeLocalAppData, 'agy', 'bin');
+    fs.mkdirSync(agyBinDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    const cmdPath = path.join(agyBinDir, 'agy.cmd');
+    fs.writeFileSync(cmdPath, '@echo off\r\n', 'utf8');
+    assert.equal(
+      resolveAgyCliBinary({ platform: 'win32', env: { LOCALAPPDATA: fakeLocalAppData }, homedir: fakeHome }),
+      cmdPath
+    );
+
+    const exePath = path.join(agyBinDir, 'agy.exe');
+    fs.writeFileSync(exePath, 'MZ', 'utf8');
+    assert.equal(
+      resolveAgyCliBinary({ platform: 'win32', env: { LOCALAPPDATA: fakeLocalAppData }, homedir: fakeHome }),
+      exePath,
+      '.exe should take precedence over .cmd inside %LOCALAPPDATA%\\agy\\bin'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('__agGetSettingsState auto-syncs worker when agy becomes available while promptSuggestions is already enabled', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-agy-resync-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'HOST_PAGE_RESYNC',
+            type: 'page',
+            title: 'Antigravity',
+            url: 'https://127.0.0.1:41234/index.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:41234/devtools/page/HOST_PAGE_RESYNC'
+          }
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const OrigWebSocket = globalThis.WebSocket;
+  let activeWs = null;
+  const settingsReplies = [];
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 1;
+      activeWs = this;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        const m = expr.match(/window\.__ag_on_settings_state\("([^"]+)",\s*(\{[\s\S]*\})\);/);
+        if (m) settingsReplies.push({ reqId: m[1], payload: JSON.parse(m[2]) });
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { result: { value: true } } }) })
+        );
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+
+  let manager = null;
+  try {
+    let installedBin = '';
+    const spawned = [];
+    const cfg = {
+      enabled: true,
+      channel: 'stable',
+      allowedOrigins: ['https://127.0.0.1'],
+      modules: { theme: true, i18n: true, metrics: false, promptSuggestions: true },
+      promptSuggestionModel: 'gemini-3.8-flash-low',
+      endpoints: [
+        {
+          channel: 'stable',
+          portFile,
+          lsLogFile: path.join(tmpDir, 'language_server.log'),
+          fallbackPort: 0,
+          channelInstalled: true,
+          conversationsDir: path.join(tmpDir, 'conversations')
+        }
+      ]
+    };
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => cfg,
+      resolveBin: () => installedBin,
+      spawnImpl: (bin, args) => {
+        const child = createMockChild(bin, args);
+        spawned.push(child);
+        return child;
+      },
+      execFileImpl: async () => ({ stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' }),
+      missingBinTtlMs: 60000
+    });
+    assert.equal(engine.getStatus().available, false);
+
+    manager = createCdpManager({
+      bundleCtrl: {
+        rebuildBundleIfNeeded: () => false,
+        getState: () => ({ activeConfig: cfg, cachedInjectScript: 'void 0;', cachedPatchVersion: '1.5.3-test' })
+      },
+      metricsReader: null,
+      promptSuggester: engine,
+      hasSqlite: () => false,
+      runOnce: true
+    });
+    await manager.sync();
+    assert.equal(spawned.length, 0);
+
+    // User installs agy while switch is already ON and clicks Re-detect
+    installedBin = '/opt/homebrew/bin/agy';
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-recheck', includeModels: true, refreshModels: true })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(spawned.length, 1, 'Re-detect must immediately start worker when promptSuggestions is already enabled');
+    assert.equal(
+      settingsReplies[0].payload.agyStatus.running || settingsReplies[0].payload.agyStatus.starting,
+      true
+    );
+    engine.stop({ terminateAll: true });
+    spawned[0].finishExit(0, 'SIGTERM');
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

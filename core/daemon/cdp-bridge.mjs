@@ -21,7 +21,8 @@ import { createCdpRelaunchController } from './cdp-relaunch.mjs';
 
 export const ALLOWED_EXTERNAL_LINKS = Object.freeze({
   github: 'https://github.com/nkjDSLcvanv/antigravity-codex-theme',
-  feedback: 'https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20'
+  feedback: 'https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20',
+  agyDocs: 'https://antigravity.google/docs/getting-started'
 });
 
 export function openAllowlistedExternalLink(key, { execFileFn = execFile, platform = process.platform } = {}) {
@@ -1219,7 +1220,7 @@ export function createCdpManager({
                   } catch {}
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
                     try {
-                      promptSuggester.syncState();
+                      promptSuggester.syncState({ refreshBin: true });
                     } catch {}
                   }
                   if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {
@@ -1241,14 +1242,37 @@ export function createCdpManager({
                   }
                 }
                 const { activeConfig, cachedPatchVersion } = bundleCtrl.getState();
-                const agyStatus =
-                  promptSuggester && typeof promptSuggester.getStatus === 'function'
-                    ? promptSuggester.getStatus()
-                    : { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' };
+                const forceListModels = includeModels && (refreshModels || forceReload);
+                if (
+                  !forceListModels &&
+                  promptSuggester &&
+                  typeof promptSuggester.getStatus === 'function' &&
+                  !promptSuggester.getStatus().available
+                ) {
+                  promptSuggester.getStatus({ refresh: true });
+                }
                 let modelsInfo = null;
                 if (includeModels && promptSuggester && typeof promptSuggester.listModels === 'function') {
                   try {
-                    modelsInfo = await promptSuggester.listModels({ force: refreshModels });
+                    modelsInfo = await promptSuggester.listModels({ force: refreshModels || forceReload });
+                  } catch {}
+                }
+                let agyStatus =
+                  promptSuggester && typeof promptSuggester.getStatus === 'function'
+                    ? promptSuggester.getStatus({ refresh: !includeModels && (refreshModels || forceReload) })
+                    : { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' };
+                if (
+                  activeConfig.enabled &&
+                  activeConfig.modules?.promptSuggestions &&
+                  agyStatus.available &&
+                  !agyStatus.running &&
+                  !agyStatus.starting &&
+                  promptSuggester &&
+                  typeof promptSuggester.syncState === 'function'
+                ) {
+                  try {
+                    promptSuggester.syncState();
+                    agyStatus = promptSuggester.getStatus();
                   } catch {}
                 }
                 let installedFonts = null;
@@ -1303,7 +1327,7 @@ export function createCdpManager({
                     : { ok: false, error: 'updateUserConfig unavailable' };
                 if (writeRes.ok) {
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
-                    promptSuggester.syncState();
+                    promptSuggester.syncState({ refreshBin: Boolean(patch?.modules?.promptSuggestions) });
                   }
                   const { activeConfig } = bundleCtrl.getState();
                   if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {

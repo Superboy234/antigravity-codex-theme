@@ -302,9 +302,15 @@ export function resolveAgyCliBinary({ platform = process.platform, env = process
     env.AGY_BIN,
     ...(isWin
       ? [
+          ...(env.LOCALAPPDATA
+            ? [
+                path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'),
+                path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.cmd'),
+                path.join(env.LOCALAPPDATA, 'Programs', 'Antigravity', 'bin', 'agy.exe')
+              ]
+            : []),
           path.join(homedir, '.local', 'bin', 'agy.exe'),
-          path.join(homedir, '.local', 'bin', 'agy.cmd'),
-          path.join(env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'bin', 'agy.exe')
+          path.join(homedir, '.local', 'bin', 'agy.cmd')
         ]
       : [
           path.join(homedir, '.local', 'bin', 'agy'),
@@ -340,6 +346,7 @@ export function resolveAgyCliBinary({ platform = process.platform, env = process
 const STOP_KILL_TIMEOUT_MS = 4000;
 const RESTART_GRACE_MS = 150;
 const MAX_QUEUE_SIZE = 6;
+const MISSING_BIN_TTL_MS = 10000;
 
 export function createPromptSuggestionEngine({
   getConfig,
@@ -351,9 +358,12 @@ export function createPromptSuggestionEngine({
   restartGraceMs = RESTART_GRACE_MS,
   turnTimeoutMs = TURN_TIMEOUT_MS,
   maxTurnsPerWorker = MAX_TURNS_PER_WORKER,
-  maxQueueSize = MAX_QUEUE_SIZE
+  maxQueueSize = MAX_QUEUE_SIZE,
+  missingBinTtlMs = MISSING_BIN_TTL_MS,
+  now = Date.now
 } = {}) {
   let agyBinCache = undefined;
+  let agyBinCheckedAt = 0;
   let proc = null;
   let activeModel = '';
   let ready = false;
@@ -373,9 +383,22 @@ export function createPromptSuggestionEngine({
   const cache = new Map();
 
   function getAgyBin({ refresh = false } = {}) {
-    if (!refresh && agyBinCache !== undefined) return agyBinCache;
+    const curMs = now();
+    if (!refresh && agyBinCache !== undefined) {
+      if (agyBinCache || curMs - agyBinCheckedAt < missingBinTtlMs) {
+        return agyBinCache;
+      }
+    }
     agyBinCache = resolveBin() || '';
+    agyBinCheckedAt = curMs;
     return agyBinCache;
+  }
+
+  function invalidateAgyBinIfMissing(err) {
+    if (err && err.code === 'ENOENT') {
+      agyBinCache = undefined;
+      agyBinCheckedAt = 0;
+    }
   }
 
   function isEnabled() {
@@ -621,7 +644,7 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function ensureStarted() {
+  function ensureStarted({ refreshBin = false } = {}) {
     if (!isEnabled()) return false;
     const model = getTargetModel();
     if (proc && !proc.killed && proc.exitCode === null) {
@@ -635,7 +658,7 @@ export function createPromptSuggestionEngine({
       return true;
     }
     if (starting) return true;
-    const bin = getAgyBin();
+    const bin = getAgyBin({ refresh: refreshBin });
     if (!bin) {
       flushQueueUncompleted();
       return false;
@@ -680,7 +703,8 @@ export function createPromptSuggestionEngine({
           }
         }
       );
-    } catch {
+    } catch (err) {
+      invalidateAgyBinIfMissing(err);
       starting = false;
       flushQueueUncompleted();
       return false;
@@ -748,7 +772,8 @@ export function createPromptSuggestionEngine({
       }
     });
 
-    child.on('error', () => {
+    child.on('error', (err) => {
+      invalidateAgyBinIfMissing(err);
       if (proc !== child) return;
       stop();
     });
@@ -777,12 +802,12 @@ export function createPromptSuggestionEngine({
     return true;
   }
 
-  function syncState() {
+  function syncState({ refreshBin = false } = {}) {
     if (!isEnabled()) {
       stop();
       return;
     }
-    ensureStarted();
+    ensureStarted({ refreshBin });
   }
 
   async function suggestWithMeta({
@@ -902,7 +927,16 @@ export function createPromptSuggestionEngine({
             families: parsed
           };
         }
-      } catch {}
+      } catch (err) {
+        invalidateAgyBinIfMissing(err);
+        if (err && err.code === 'ENOENT') {
+          return {
+            available: false,
+            fetched: false,
+            families: modelsCache || DEFAULT_MODEL_FAMILIES
+          };
+        }
+      }
       return {
         available: true,
         fetched: false,
@@ -923,8 +957,8 @@ export function createPromptSuggestionEngine({
     suggestWithMeta,
     stop,
     listModels,
-    getStatus: () => ({
-      available: Boolean(getAgyBin()),
+    getStatus: ({ refresh = false } = {}) => ({
+      available: Boolean(getAgyBin({ refresh })),
       running: Boolean(proc && !proc.killed && proc.exitCode === null),
       starting: Boolean(starting || (stoppingProcs.size > 0 && pendingStart) || restartTimer),
       stoppingCount: stoppingProcs.size,
