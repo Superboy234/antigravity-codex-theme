@@ -2389,5 +2389,13 @@
   "Continue in New Workspace": "在新工作区中继续",
   "Cannot continue as a new conversation during Battle Mode — end the battle first": "对战模式下无法继续为新对话——请先结束对战",
   "Cannot continue a subagent's side question as a new conversation": "无法将子智能体的旁路提问继续为新对话",
-  "Cannot continue as a new conversation while side question is running": "旁路提问运行期间无法继续为新对话"
+  "Cannot continue as a new conversation while side question is running": "旁路提问运行期间无法继续为新对话",
+  "Subtitle": "副标题",
+  "Automatically pin conversations when you send a message. Unpin as needed to keep your Pinned list focused.": "发送消息时自动置顶对话。可按需取消置顶，保持置顶列表精简聚焦。",
+  "Keep running conversations in a separate Working section instead of in the Inbox.": "将运行中的对话单独归入「正在工作」分组，而不放在收件箱中。",
+  "Move idle Inbox conversations to Resolved automatically after the selected time.": "在选定时间后自动将空闲的收件箱对话移至「已解决」。",
+  "Working Section": "「正在工作」分组",
+  "Locked while grouped by Status": "按状态分组时已锁定",
+  "Workspace + Worktree": "工作区 + Worktree",
+  "Project + Worktree": "项目 + Worktree"
 }

@@ -1815,6 +1815,96 @@ test('75-settings-ui shows missing agy CLI pill when OFF and platform install no
   hWin.cleanup();
 });
 
+test('parseAgyModelsOutput prefers Gemini 4 Hydrogen as recommended and 75-settings-ui renders actionable error banner for invalid_model/auth', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const raw238 = [
+    'gemini-4-neon-low              Gemini 4 Neon (Low)',
+    'gemini-4-neon-high             Gemini 4 Neon (High)',
+    'gemini-4-carbon-low            Gemini 4 Carbon (Low)',
+    'gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)',
+    'gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)',
+    'gemini-3.8-flash-low           Gemini 3.8 Flash (Low)'
+  ].join('\n');
+  const fams = parseAgyModelsOutput(raw238);
+  assert.equal(fams[0].name, 'Gemini 4 Hydrogen');
+  assert.equal(fams[0].recommended, true);
+  assert.equal(fams[0].defaultEffort, 'Low');
+  assert.equal(fams.find((f) => f.key === 'gemini-3.8-flash')?.recommended, false);
+
+  const h = createSettingsUiHarness();
+  let intervalCalls = 0;
+  h.sandbox.setInterval = () => {
+    intervalCalls += 1;
+    return intervalCalls;
+  };
+  h.mount('1.5.4-stable-agy-err', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true }
+  });
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  intervalCalls = 0;
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: {
+      promptSuggestionModel: 'gemini-3.8-flash-low',
+      modules: { i18n: true, promptSuggestions: true }
+    },
+    agyStatus: {
+      available: true,
+      running: false,
+      starting: false,
+      ready: false,
+      warmed: false,
+      activeModel: 'gemini-3.8-flash-low',
+      errorCode: 'invalid_model',
+      lastError: 'invalid model selection: model gemini-3.8-flash-low is not recognized'
+    }
+  });
+  await flushMicrotasks();
+  const html = h.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="error">[\s\S]*?模型不可用/);
+  assert.match(html, /id="ag-s-agy-error-banner"/);
+  assert.ok(html.includes('gemini-3.8-flash-low'));
+  assert.ok(html.includes('刷新模型'));
+  assert.match(html, /class="ag-s-subrow ag-s-subrow-model"><div class="ag-s-row-info"><div class="ag-s-sub-label">预测模型/);
+  assert.equal(intervalCalls, 0, 'Status polling must pause while worker is halted on invalid_model');
+
+  // Clicking #ag-s-retry-agy on invalid_model requests fresh models & worker retry
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  const retryCall = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(retryCall?.payload?.includeModels, true);
+  assert.equal(retryCall?.payload?.refreshModels, true);
+
+  // Transient worker_error keeps polling active and retries WITHOUT blocking on agy models
+  intervalCalls = 0;
+  h.sandbox.__ag_on_settings_state(retryCall.payload.reqId, {
+    ok: true,
+    config: {
+      promptSuggestionModel: 'gemini-4-hydrogen-low',
+      modules: { i18n: true, promptSuggestions: true }
+    },
+    agyStatus: {
+      available: true,
+      running: false,
+      starting: false,
+      ready: false,
+      warmed: false,
+      activeModel: 'gemini-4-hydrogen-low',
+      errorCode: 'worker_error',
+      lastError: 'Eligibility check failed: EOF'
+    }
+  });
+  await flushMicrotasks();
+  assert.ok(intervalCalls > 0, 'Transient worker_error must keep polling so auto-recovery updates the panel');
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  const fastRetry = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(fastRetry?.payload?.includeModels, false, 'Transient worker_error retry should skip slow agy models fetch');
+  assert.equal(fastRetry?.payload?.refreshModels, true);
+  h.cleanup();
+});
+
 test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and clears __ag_on_route_change (Global-A)', () => {
   const code = ['00-head.js', '90-tail.js']
     .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))

@@ -686,6 +686,14 @@
         if (trimmed === 'Value') return '值';
         if (trimmed === 'Scope') return '作用域';
       }
+      if (
+        baseVal === undefined &&
+        trimmed === 'Repo' &&
+        (contextEl.closest('[data-testid="customize-group-by"]') ||
+          contextEl.closest('[data-testid="customize-group-by-option-repo"]'))
+      ) {
+        return '仓库';
+      }
       return baseVal;
     }
 

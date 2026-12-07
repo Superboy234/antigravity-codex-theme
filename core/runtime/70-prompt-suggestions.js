@@ -35,7 +35,7 @@
       const CONV_VIEW_SELECTOR = '[data-testid="conversation-view"]';
       const USER_MSG_SELECTOR = '[data-testid="user-message-content"], .agy-user-bubble';
       const MAX_DISMISSED_CACHE = 64;
-      const INFLIGHT_TIMEOUT_MS = 35000;
+      const INFLIGHT_TIMEOUT_MS = 90000;
       const RETRY_BACKOFF_MS = 2500;
       const CASCADE_PLACEHOLDER_RE =
         /^(?:conversation|new|draft|empty|none|null|undefined|unknown|placeholder|default|pending)$/i;
@@ -80,7 +80,9 @@
           retryAfterMs: 0,
           retryCount: 0,
           retryTimer: null,
-          wasGenerating: false
+          wasGenerating: false,
+          seenIdleFingerprint: '',
+          armedFingerprint: ''
         };
       }
 
@@ -682,19 +684,36 @@
 
         if (scopeChanged) {
           clearPaneState(state, { clearInflight: true });
+          state.wasGenerating = false;
+          state.seenIdleFingerprint = '';
+          state.armedFingerprint = '';
         }
 
         if (pane.generating) {
           state.wasGenerating = true;
+          state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
           return;
         }
 
+        const justFinished = state.wasGenerating;
         state.wasGenerating = false;
         const turn = pane.turn;
         if (!turn) {
+          state.seenIdleFingerprint = '__empty__';
+          state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
           return;
+        }
+
+        if (justFinished && turn.fingerprint !== state.seenIdleFingerprint) {
+          state.seenIdleFingerprint = turn.fingerprint;
+          state.armedFingerprint = turn.fingerprint;
+        } else if (state.seenIdleFingerprint === '__empty__') {
+          state.seenIdleFingerprint = turn.fingerprint;
+          state.armedFingerprint = turn.fingerprint;
+        } else {
+          state.seenIdleFingerprint = turn.fingerprint;
         }
 
         if (state.currentFingerprint && state.currentFingerprint !== turn.fingerprint) {
@@ -982,13 +1001,28 @@
           return false;
         }
 
+        const fp = state.currentFingerprint;
         const text = state.currentSuggestion;
-        markDismissed(state.currentFingerprint);
         state.currentSuggestion = '';
         syncOverlays(panes);
-        return insertTextIntoLexical(editor, text, () => {
+        const started = insertTextIntoLexical(editor, text, (inserted) => {
+          if (disposed) return;
+          if (inserted) {
+            markDismissed(fp);
+          } else if (
+            paneStates.get(editor) === state &&
+            state.currentFingerprint === fp &&
+            !state.currentSuggestion
+          ) {
+            state.currentSuggestion = text;
+          }
           syncOverlays();
         });
+        if (!started) {
+          state.currentSuggestion = text;
+          syncOverlays(panes);
+        }
+        return started;
       }
 
       function reconcileAllPanesFast() {
@@ -1022,6 +1056,7 @@
           reconcilePaneState(pane, state);
           if (pane.generating || !pane.turn) continue;
           if (
+            pane.turn.fingerprint === state.armedFingerprint &&
             pane.turn.fingerprint !== state.currentFingerprint &&
             !dismissedFingerprints.has(pane.turn.fingerprint)
           ) {

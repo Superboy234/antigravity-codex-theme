@@ -412,6 +412,19 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   display: none !important;
 }
 
+#ag-settings-pane .ag-s-subrow-model {
+  gap: 12px 16px;
+}
+
+#ag-settings-pane .ag-s-subrow-model > .ag-s-row-info {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+#ag-settings-pane .ag-s-subrow-model > .ag-s-picker-controls {
+  margin-left: auto;
+}
+
 #ag-settings-pane .ag-s-sublist {
   margin-top: 12px;
   padding-top: 4px;
@@ -602,20 +615,32 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   animation: agSettingsPulseDot 1.2s ease-in-out infinite;
 }
 
-#ag-settings-pane .ag-s-worker-pill[data-status="missing"] .ag-s-worker-dot {
+#ag-settings-pane .ag-s-worker-pill[data-status="missing"] .ag-s-worker-dot,
+#ag-settings-pane .ag-s-worker-pill[data-status="error"] .ag-s-worker-dot {
   background-color: var(--ag-s-err);
 }
 
 #ag-settings-pane .ag-s-agy-notice {
-  margin-top: 12px;
+  margin-top: 10px;
   padding: 10px 12px;
   border-radius: 10px;
-  background-color: var(--ag-s-surface);
-  border: 1px solid var(--ag-s-border);
-  border-left: 3px solid var(--ag-s-err);
+  background-color: color-mix(in srgb, var(--ag-s-err) 5%, var(--ag-s-surface));
+  border: 1px solid color-mix(in srgb, var(--ag-s-err) 24%, var(--ag-s-border));
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+#ag-settings-pane .ag-s-agy-notice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#ag-settings-pane .ag-s-agy-notice-head > .ag-s-agy-notice-text {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 #ag-settings-pane .ag-s-agy-notice-text {
@@ -645,6 +670,19 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   user-select: all;
   min-width: 0;
   flex: 1;
+}
+
+#ag-settings-pane .ag-s-agy-err-detail {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background-color: var(--ag-s-card);
+  border: 1px solid var(--ag-s-hairline);
+  font-family: var(--ag-s-mono) !important;
+  font-size: 11px !important;
+  line-height: 16px !important;
+  color: var(--ag-s-err) !important;
+  word-break: break-word;
 }
 
 #ag-settings-pane .ag-s-agy-actions {

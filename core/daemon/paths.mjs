@@ -302,7 +302,7 @@ export function createBundleController({
     contextLimit: 'auto',
     manualContextLimit: 0,
     fallbackContextLimit: 256000,
-    promptSuggestionModel: 'gemini-3.8-flash-low',
+    promptSuggestionModel: 'gemini-4-hydrogen-low',
     modules: {
       theme: true,
       i18n: true,
@@ -463,7 +463,7 @@ export function createBundleController({
     const promptSuggestionModel =
       rawPromptModel && !rawPromptModel.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(rawPromptModel)
         ? rawPromptModel
-        : 'gemini-3.8-flash-low';
+        : 'gemini-4-hydrogen-low';
 
     activeConfig = {
       enabled,

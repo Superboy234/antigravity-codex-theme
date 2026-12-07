@@ -1271,7 +1271,7 @@ export function createCdpManager({
                   typeof promptSuggester.syncState === 'function'
                 ) {
                   try {
-                    promptSuggester.syncState();
+                    promptSuggester.syncState({ resetError: Boolean(refreshModels || forceReload) });
                     agyStatus = promptSuggester.getStatus();
                   } catch {}
                 }
@@ -1327,7 +1327,10 @@ export function createCdpManager({
                     : { ok: false, error: 'updateUserConfig unavailable' };
                 if (writeRes.ok) {
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
-                    promptSuggester.syncState({ refreshBin: Boolean(patch?.modules?.promptSuggestions) });
+                    promptSuggester.syncState({
+                      refreshBin: Boolean(patch?.modules?.promptSuggestions),
+                      resetError: Boolean(patch?.modules?.promptSuggestions || patch?.promptSuggestionModel)
+                    });
                   }
                   const { activeConfig } = bundleCtrl.getState();
                   if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {

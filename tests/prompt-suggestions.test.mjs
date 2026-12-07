@@ -1133,6 +1133,26 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}
     return textEl ? textEl.textContent : '';
   }
 
+  function finishGeneration(...targetPanes) {
+    const cancelBtns = targetPanes.map((p) => {
+      const btn = document.createElement('BUTTON');
+      btn.setAttribute('data-testid', 'input-cancel-button');
+      p.composer.appendChild(btn);
+      return { p, btn };
+    });
+    observers[0].trigger(
+      cancelBtns.map(({ p, btn }) => ({ type: 'childList', target: p.composer, addedNodes: [btn], removedNodes: [] }))
+    );
+    flushTimers({ maxDelay: 1000 });
+    for (const { p, btn } of cancelBtns) {
+      p.composer.removeChild(btn);
+    }
+    observers[0].trigger(
+      cancelBtns.map(({ p, btn }) => ({ type: 'childList', target: p.composer, addedNodes: [], removedNodes: [btn] }))
+    );
+    flushTimers({ maxDelay: 1000 });
+  }
+
   return {
     window: windowObj,
     document,
@@ -1146,6 +1166,7 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}
     docListeners,
     winListeners,
     makePane,
+    finishGeneration,
     flushTimers,
     advanceTime,
     flushRafs,
@@ -1162,8 +1183,8 @@ test('frontend switching from Session A to already-ended Session B immediately h
   });
   h.body.appendChild(pane.view);
 
-  // Initial tick requests suggestion for Session A
-  h.flushTimers();
+  // Generating -> done triggers suggestion for Session A
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].conversationId, 'conv-alpha');
   assert.match(h.requests[0].lastAssistant, /项目A/);
@@ -1189,14 +1210,19 @@ test('frontend switching from Session A to already-ended Session B immediately h
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'Session A overlay must vanish immediately upon switch');
   assert.equal(pane.host.getAttribute('data-ag-has-suggestion'), null);
 
-  // Pressing Tab while Session B is in-flight must NOT insert Session A's text
+  // Pressing Tab after switching to Session B must NOT insert Session A's text
   pane.editor.focus();
   const tabEv = h.document.dispatchEvent('keydown', { key: 'Tab' });
   assert.equal(tabEv.defaultPrevented, false);
   assert.equal(pane.editor.dispatchedEvents.length, 0);
 
-  // Debounced tick fires request for Session B; Session A overlay MUST still stay hidden while B is in-flight
-  h.flushTimers();
+  // Already-ended Session B does NOT auto-request when merely browsing history
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'browsing already-ended Session B must not trigger new request');
+
+  // Once Session B finishes generating a new reply, it emits a request while keeping A hidden
+  pane.assistantEl.textContent = '项目B的文档已更新并发布完毕。';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[1].conversationId, 'conv-bravo');
   assert.match(h.requests[1].lastAssistant, /项目B/);
@@ -1229,7 +1255,7 @@ test('frontend late async callback for Session A is rejected even if Session B h
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers();
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   const reqIdA = h.requests[0].reqId;
 
@@ -1272,7 +1298,7 @@ test('frontend split-screen dual-pane and nested Side Question panes stay strict
   h.body.appendChild(leftPane.view);
   h.body.appendChild(rightPane.view);
 
-  h.flushTimers();
+  h.finishGeneration(leftPane, rightPane, sidePane);
   assert.equal(h.requests.length, 3, 'all 3 panes must emit independent requests');
 
   const reqLeft = h.requests.find((r) => r.conversationId === 'conv-left');
@@ -1338,7 +1364,7 @@ test('frontend cleanup disconnects observers, cancels timers/rAFs, and removes a
   assert.equal(h.observers[0].disconnected, false);
   assert.ok(h.timers.size > 0, 'initial scan timer should be scheduled');
 
-  h.flushTimers();
+  h.finishGeneration(pane);
   h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, suggestion: '继续下一步' });
   assert.equal(h.getVisibleOverlayText(pane.host), '继续下一步');
 
@@ -1412,8 +1438,8 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   pane.view.appendChild(pane.composer);
   h.body.appendChild(pane.view);
 
-  // 1) Initial tick extracts latest turn in O(1) from the tail without measuring any of the 50 historical nodes
-  h.flushTimers();
+  // 1) Generating -> done extracts latest turn in O(1) from the tail without measuring any of the 50 historical nodes
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].lastAssistant, '最后一条助手回复');
   assert.equal(oldNodeRectReads, 0, 'reverse scan must not touch getBoundingClientRect on historical nodes');
@@ -1448,8 +1474,9 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'scope change must still immediately hide overlay');
   assert.equal(tailRectReads, 0, 'scope change fast-clear must not scan messages');
 
-  // Switch back, deliver NONE (empty suggestion) so currentFingerprint is set with hidden overlay
-  h.flushTimers();
+  // Finish a new turn in conv-perf-2, deliver NONE (empty suggestion) so currentFingerprint is set with hidden overlay
+  pane.assistantEl.textContent = '第二个会话的新回复';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, suggestion: '' });
   assert.equal(h.getVisibleOverlayText(pane.host), '');
@@ -1707,7 +1734,7 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   };
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(
     h.requests[0].conversationId,
@@ -1716,12 +1743,11 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   );
 
   // Without Fiber and with placeholder in both DOM & route, must NOT emit literal "conversation"
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '' });
   delete pane.editor['__reactFiber$test'];
   pane.view.setAttribute('data-cascade-id', 'CONVERSATION');
   pane.assistantEl.textContent = '二次配置检查通过。';
-  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '' });
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.notEqual(h.requests[1].conversationId.toLowerCase(), 'conversation');
   assert.ok(h.requests[1].conversationId.startsWith('main:'), 'unbound placeholder should fall back to scoped hash');
@@ -1744,8 +1770,7 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   };
   pane.view.appendChild(sidePane.view);
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, completed: true, suggestion: '' });
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [sidePane.view], removedNodes: [] }]);
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(sidePane);
   const sideReq = h.requests.find((r) => /旁路回复/.test(r.lastAssistant));
   assert.ok(sideReq);
   assert.notEqual(sideReq.conversationId, realUuid, 'side pane fiber traversal must not cross outside side container');
@@ -1763,8 +1788,8 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
   });
   h.body.appendChild(pane.view);
 
-  // 1) Initial request
-  h.flushTimers({ maxDelay: 1000 });
+  // 1) Initial request after generation finishes
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
 
   // Daemon reports incomplete (e.g. warmup/dropped/timeout)
@@ -1806,8 +1831,7 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
 
   // Genuine NONE (completed: true, suggestion: '') DOES lock currentFingerprint (no re-request)
   pane.assistantEl.textContent = '好的，全部搞定了。';
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
-  h.advanceTime(500);
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 4);
   h.window.__ag_on_prompt_suggestion(h.requests[3].reqId, {
     ok: true,
@@ -1822,7 +1846,7 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
 
-test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is never permanently locked', () => {
+test('16-C frontend: 90s inflight timeout covers 75s cold warmup and clears dropped CDP request so pane is never permanently locked', () => {
   const h = createPromptSuggestionsHarness();
   const pane = h.makePane({
     cascadeId: 'conv-timeout-16c',
@@ -1831,17 +1855,19 @@ test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is 
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
-  assert.equal(h.timers.size, 1, '35s inflight watchdog timer should be active');
+  assert.equal(h.timers.size, 1, '90s inflight watchdog timer should be active');
 
-  // While still in-flight before 35s, ticks do not send duplicate request
+  // While still in-flight at 75s (during cold agy warmup), ticks do NOT drop or duplicate request
+  h.advanceTime(75000);
+  assert.equal(h.timers.size, 1, 'must not expire before 75s backend warmup finishes');
   h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
   h.advanceTime(1000);
   assert.equal(h.requests.length, 1);
 
-  // Advance past 35s with NO response -> watchdog clears inflightReqId & inflightFingerprint
-  h.advanceTime(35000);
+  // Advance past 90s total with NO response -> watchdog clears inflightReqId & inflightFingerprint
+  h.advanceTime(15000);
   assert.equal(h.timers.size, 0, 'inflight timer should have fired and cleared itself');
 
   // Because inflightReqId is cleared and no overlay is visible, needsFastReconcile() is false -> 0 sync layout reads on idle mutation
@@ -1856,7 +1882,7 @@ test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is 
 
   // Debounced tick after timeout cleanly retries the request and renders response
   h.advanceTime(500);
-  assert.equal(h.requests.length, 2, 'dropped request must be retried on next tick after 35s timeout');
+  assert.equal(h.requests.length, 2, 'dropped request must be retried on next tick after 90s timeout');
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, {
     ok: true,
     completed: true,
@@ -1877,7 +1903,7 @@ test('16-D frontend: history.pushState/replaceState triggers ag-route-change and
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].conversationId, 'conv-alpha');
 
@@ -1896,8 +1922,11 @@ test('16-D frontend: history.pushState/replaceState triggers ag-route-change and
   // Overlay from conv-alpha must vanish IMMEDIATELY on pushState!
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'history.pushState must immediately clear stale overlay');
 
-  // Scheduled tick requests suggestion for conv-bravo
+  // Already-ended conv-bravo does not fire request on mere navigation; finishing a new reply in conv-bravo does
   h.advanceTime(200);
+  assert.equal(h.requests.length, 1);
+  pane.assistantEl.textContent = '项目B最新构建已通过。';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[1].conversationId, 'conv-bravo');
 
@@ -1926,7 +1955,7 @@ test('16-F frontend: subagent-tab-composer is isolated as subagent pane and neve
   mainPane.view.appendChild(subagentPane.view);
   h.body.appendChild(mainPane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(mainPane, subagentPane);
   assert.equal(h.requests.length, 2, 'main pane and subagent pane must emit independent requests');
 
   const mainReq = h.requests.find((r) => r.conversationId === 'main-conv-1111');
@@ -1962,7 +1991,7 @@ test('bilingual kbd.title switches between Chinese and English based on MODULES.
     assistantText: '已完成。'
   });
   hZh.body.appendChild(paneZh.view);
-  hZh.flushTimers({ maxDelay: 1000 });
+  hZh.finishGeneration(paneZh);
   hZh.window.__ag_on_prompt_suggestion(hZh.requests[0].reqId, { ok: true, completed: true, suggestion: '下一步' });
   const kbdZh = paneZh.host.querySelector('.ag-prompt-ghost-kbd');
   assert.ok(kbdZh);
@@ -1977,7 +2006,7 @@ test('bilingual kbd.title switches between Chinese and English based on MODULES.
     assistantText: 'Done.'
   });
   hEn.body.appendChild(paneEn.view);
-  hEn.flushTimers({ maxDelay: 1000 });
+  hEn.finishGeneration(paneEn);
   hEn.window.__ag_on_prompt_suggestion(hEn.requests[0].reqId, { ok: true, completed: true, suggestion: 'Run tests' });
   const kbdEn = paneEn.host.querySelector('.ag-prompt-ghost-kbd');
   assert.ok(kbdEn);
@@ -2390,4 +2419,279 @@ test('__agGetSettingsState auto-syncs worker when agy becomes available while pr
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('agy startup ERROR result never fakes warmed=true, exposes errorCode/lastError, halts respawn loop until model change or resetError, and omits --effort for suffixless models', async () => {
+  let fakeNow = 10000;
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-3.8-flash-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    now: () => fakeNow
+  });
+
+  // 1. Default deprecated model emits ERROR result before init (exact agy 1.5.25 output)
+  engine.syncState();
+  assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].args.includes('--effort'));
+  spawned[0].stderr.emit(
+    'data',
+    Buffer.from('error: invalid model selection (--model "gemini-3.8-flash-low" --effort "low"): --effort is not supported for model "gemini-3.8-flash-low"\n')
+  );
+  spawned[0].stdout.emit(
+    'data',
+    Buffer.from(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: '',
+          status: 'ERROR',
+          response: '',
+          error:
+            'invalid model selection (--model "gemini-3.8-flash-low" --effort "low"): --effort is not supported for model "gemini-3.8-flash-low"'
+        }
+      }) + '\n'
+    )
+  );
+  spawned[0].finishExit(1, null);
+
+  const errStatus = engine.getStatus();
+  assert.equal(errStatus.ready, false, 'Must not mark ready when init never arrived');
+  assert.equal(errStatus.warmed, false, 'Startup ERROR result must NEVER fake warmed=true');
+  assert.equal(errStatus.errorCode, 'invalid_model');
+  assert.match(errStatus.lastError, /invalid model selection/);
+
+  // 2. Subsequent background syncState() polls MUST NOT respawn in a loop for the same invalid model
+  fakeNow += 120000;
+  engine.syncState();
+  engine.syncState();
+  assert.equal(spawned.length, 1, 'Circuit breaker must halt respawn loop for invalid_model');
+
+  // 3. Suggest request while circuit-open settles immediately as uncompleted without spawning
+  const res = await engine.suggestWithMeta({
+    fingerprint: 'fp-blocked',
+    conversationId: 'c1',
+    lastUser: 'hi',
+    lastAssistant: 'done'
+  });
+  assert.deepEqual(res, { completed: false, suggestion: '' });
+  assert.equal(spawned.length, 1);
+
+  // 4. Switching to a suffixless custom model clears error & omits --effort flag
+  cfg.promptSuggestionModel = 'custom-single-tier';
+  engine.syncState();
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[1].args.includes('--effort'), false, 'Suffixless model must omit --effort');
+  assert.equal(engine.getStatus().errorCode, '');
+
+  // 5. Real init + warmup OK result sets warmed=true cleanly
+  spawned[1].stdout.emit('data', Buffer.from(JSON.stringify({ event: 'init' }) + '\n'));
+  assert.equal(engine.getStatus().ready, true);
+  assert.equal(engine.getStatus().warmed, false);
+  spawned[1].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: 'OK' } }) + '\n')
+  );
+  assert.equal(engine.getStatus().warmed, true);
+  assert.equal(engine.getStatus().lastError, '');
+
+  engine.stop({ terminateAll: true });
+  spawned[1].finishExit(0, 'SIGTERM');
+});
+
+test('agy pre-ready non-zero exit captures stderr and applies exponential backoff (5s -> 15s)', () => {
+  let fakeNow = 50000;
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-4-hydrogen-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    now: () => fakeNow
+  });
+
+  // First crash -> 5s backoff
+  engine.syncState();
+  assert.equal(spawned.length, 1);
+  spawned[0].stderr.emit('data', Buffer.from('error: temporary upstream disconnect\n'));
+  spawned[0].finishExit(1, null);
+  assert.equal(engine.getStatus().errorCode, 'worker_error');
+  assert.equal(engine.getStatus().lastError, 'temporary upstream disconnect');
+
+  fakeNow += 4999;
+  engine.syncState();
+  assert.equal(spawned.length, 1, 'Must hold off before 5s backoff expires');
+
+  // After 5s -> retries once; second crash -> 15s backoff
+  fakeNow += 1;
+  engine.syncState();
+  assert.equal(spawned.length, 2);
+  spawned[1].stderr.emit('data', Buffer.from('error: temporary upstream disconnect\n'));
+  spawned[1].finishExit(1, null);
+
+  fakeNow += 14999;
+  engine.syncState();
+  assert.equal(spawned.length, 2, 'Second failure must back off 15s');
+
+  // Explicit resetError bypasses backoff immediately
+  engine.syncState({ resetError: true });
+  assert.equal(spawned.length, 3);
+  engine.stop({ terminateAll: true });
+  spawned[2].finishExit(0, 'SIGTERM');
+});
+
+test('frontend skips historical idle sessions & virtual-scroll changes, triggering only on generation end or empty -> reply', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-history',
+    userText: '旧问题',
+    assistantText: '旧回答。'
+  });
+  h.body.appendChild(pane.view);
+
+  // Opening an already-ended conversation must NOT fire a request
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'opening historical conversation must not waste quota');
+
+  // Simulating virtual scroll revealing a different earlier assistant node without generating must NOT trigger
+  pane.assistantEl.textContent = '更早的历史回答。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'idle DOM text shift (e.g. scroll) must not trigger suggestion');
+
+  // Cancelling a generation BEFORE any new assistant text arrives must NOT re-trigger old turn
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 0, 'cancelling before new reply text must not re-predict old turn');
+
+  // Brand-new reply after empty/user-last state triggers even without observing cancel button
+  pane.assistantEl.textContent = '';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  pane.assistantEl.textContent = '新的快速回复已完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'new reply after user-last/empty turn should trigger');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('acceptSuggestion restores ghost text when Lexical rejects synthetic insertion, and dismisses when inserted', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-accept-restore',
+    userText: '帮我跑测试',
+    assistantText: '测试已全部通过。'
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '提交并推送代码'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码');
+
+  // 1. Lexical rejects both beforeinput & paste (editor stays empty) -> suggestion MUST be restored!
+  pane.editor.focus();
+  const tab1 = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tab1.defaultPrevented, true);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'temporarily hidden while insertion runs');
+  h.flushRafs();
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'failed insertion must restore suggestion');
+
+  // 2. Lexical accepts insertion (editor becomes non-empty) -> suggestion dismissed and stays hidden even if cleared
+  const origDispatch = pane.editor.dispatchEvent.bind(pane.editor);
+  pane.editor.dispatchEvent = (ev) => {
+    if (ev && ev.type === 'beforeinput' && ev.data) {
+      pane.editor.textContent = ev.data;
+    }
+    return origDispatch(ev);
+  };
+  const tab2 = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tab2.defaultPrevented, true);
+  h.flushRafs();
+  assert.equal(pane.editor.textContent, '提交并推送代码');
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'successful insertion must mark fingerprint dismissed');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('backend suggestion cache is keyed by model so switching promptSuggestionModel never serves stale results', async () => {
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-4-hydrogen-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    restartGraceMs: 5
+  });
+
+  const warm = (child) => {
+    child.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'init' }) + '\n'));
+    child.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: 'OK' } }) + '\n'));
+  };
+
+  // Turn under Model A
+  const pA = engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' });
+  warm(spawned[0]);
+  spawned[0].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: '来自 Hydrogen 的建议' } }) + '\n')
+  );
+  assert.deepEqual(await pA, { completed: true, suggestion: '来自 Hydrogen 的建议' });
+
+  // Switch to Model B -> MUST NOT return Model A's cached suggestion for identical fingerprint
+  cfg.promptSuggestionModel = 'gemini-4-carbon-low';
+  const pB = engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' });
+  spawned[0].finishExit(0, 'SIGTERM');
+  for (let i = 0; i < 30 && spawned.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(spawned.length, 2);
+  warm(spawned[1]);
+  spawned[1].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: '来自 Carbon 的建议' } }) + '\n')
+  );
+  assert.deepEqual(await pB, { completed: true, suggestion: '来自 Carbon 的建议' });
+
+  // Switching back to Model A still hits Model A's isolated cache
+  cfg.promptSuggestionModel = 'gemini-4-hydrogen-low';
+  assert.deepEqual(
+    await engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' }),
+    { completed: true, suggestion: '来自 Hydrogen 的建议' }
+  );
+
+  engine.stop({ terminateAll: true });
+  spawned[1].finishExit(0, 'SIGTERM');
 });

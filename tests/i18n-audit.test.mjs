@@ -982,6 +982,23 @@ test('Antigravity 2.38.0: localizes context indicator, model selector effort hea
     ['Continue in Shared Workspace', '在共享工作区中继续'],
     ['Continue in New Workspace', '在新工作区中继续'],
     ['Cannot continue a subagent\'s side question as a new conversation', '无法将子智能体的旁路提问继续为新对话'],
+    ['Subtitle', '副标题'],
+    [
+      'Automatically pin conversations when you send a message. Unpin as needed to keep your Pinned list focused.',
+      '发送消息时自动置顶对话。可按需取消置顶，保持置顶列表精简聚焦。'
+    ],
+    [
+      'Keep running conversations in a separate Working section instead of in the Inbox.',
+      '将运行中的对话单独归入「正在工作」分组，而不放在收件箱中。'
+    ],
+    [
+      'Move idle Inbox conversations to Resolved automatically after the selected time.',
+      '在选定时间后自动将空闲的收件箱对话移至「已解决」。'
+    ],
+    ['Working Section', '「正在工作」分组'],
+    ['Locked while grouped by Status', '按状态分组时已锁定'],
+    ['Workspace + Worktree', '工作区 + Worktree'],
+    ['Project + Worktree', '项目 + Worktree'],
     // Model effort tiers & badges must remain untouched English
     ['Low', 'Low'],
     ['Medium', 'Medium'],
@@ -1051,6 +1068,9 @@ test('Antigravity 2.38.0: localizes context indicator, model selector effort hea
     closestMatchers: ['[data-testid="project-header"]:not([data-project-icon="archived"])']
   });
   const cloudProjectName = { nodeType: 3, nodeValue: 'Cloud', parentElement: cloudProjHdr };
+  const groupByRepoEl = mkEl({ tagName: 'SPAN', closestMatchers: ['[data-testid="customize-group-by-option-repo"]'] });
+  const groupByRepo = { nodeType: 3, nodeValue: 'Repo', parentElement: groupByRepoEl };
+  const unscopedRepo = { nodeType: 3, nodeValue: 'Repo', parentElement: mkEl() };
   const credModal = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="credential-modal"]'] });
   const credKey = { nodeType: 3, nodeValue: 'Key', parentElement: credModal };
   const credVal = { nodeType: 3, nodeValue: 'Value', parentElement: credModal };
@@ -1091,6 +1111,8 @@ test('Antigravity 2.38.0: localizes context indicator, model selector effort hea
       credScope,
       pluginPillTxt,
       cloudProjectName,
+      groupByRepo,
+      unscopedRepo,
       ...unscopedBare
     ],
     attrEls: [ctxIndBtn, settingsSearchInput, cloudLocBtn]
@@ -1108,6 +1130,8 @@ test('Antigravity 2.38.0: localizes context indicator, model selector effort hea
     assert.equal(settingsSearchInput.getAttribute('aria-label'), '搜索设置');
     assert.equal(cloudLocBtn.getAttribute('aria-label'), '智能体运行位置，当前：云端');
     assert.equal(cloudProjectName.nodeValue, 'Cloud', 'Project named Cloud must stay untranslated');
+    assert.equal(groupByRepo.nodeValue, '仓库');
+    assert.equal(unscopedRepo.nodeValue, 'Repo', 'Unscoped Repo must stay untranslated');
     assert.equal(credKey.nodeValue, '键名');
     assert.equal(credVal.nodeValue, '值');
     assert.equal(credScope.nodeValue, '作用域');

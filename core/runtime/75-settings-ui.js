@@ -6,14 +6,26 @@
  */
   const AG_SETTINGS_FALLBACK_FAMILIES = [
     {
-      key: 'gemini-3.8-flash',
-      name: 'Gemini 3.8 Flash',
+      key: 'gemini-4-hydrogen',
+      name: 'Gemini 4 Hydrogen',
       recommended: true,
       defaultEffort: 'Low',
       efforts: [
-        { label: 'Low', id: 'gemini-3.8-flash-low' },
-        { label: 'Medium', id: 'gemini-3.8-flash-medium' },
-        { label: 'High', id: 'gemini-3.8-flash-high' }
+        { label: 'Low', id: 'gemini-4-hydrogen-low' },
+        { label: 'Medium', id: 'gemini-4-hydrogen-medium' },
+        { label: 'High', id: 'gemini-4-hydrogen-high' },
+        { label: 'Extra High', id: 'gemini-4-hydrogen-xhigh' }
+      ]
+    },
+    {
+      key: 'gemini-4-carbon',
+      name: 'Gemini 4 Carbon',
+      recommended: false,
+      defaultEffort: 'Medium',
+      efforts: [
+        { label: 'Low', id: 'gemini-4-carbon-low' },
+        { label: 'Medium', id: 'gemini-4-carbon-medium' },
+        { label: 'High', id: 'gemini-4-carbon-high' }
       ]
     },
     {
@@ -29,37 +41,14 @@
       ]
     },
     {
-      key: 'gemini-4-carbon',
-      name: 'Gemini 4 Carbon',
+      key: 'claude-sonnet-5-5',
+      name: 'Claude Sonnet 5.5',
       recommended: false,
       defaultEffort: 'Medium',
       efforts: [
-        { label: 'Low', id: 'gemini-4-carbon-low' },
-        { label: 'Medium', id: 'gemini-4-carbon-medium' },
-        { label: 'High', id: 'gemini-4-carbon-high' }
-      ]
-    },
-    {
-      key: 'gemini-4-argon',
-      name: 'Gemini 4 Argon',
-      recommended: false,
-      defaultEffort: 'Medium',
-      efforts: [
-        { label: 'Low', id: 'gemini-4-argon-low' },
-        { label: 'Medium', id: 'gemini-4-argon-medium' },
-        { label: 'High', id: 'gemini-4-argon-high' }
-      ]
-    },
-    {
-      key: 'gemini-4-hydrogen',
-      name: 'Gemini 4 Hydrogen',
-      recommended: false,
-      defaultEffort: 'Medium',
-      efforts: [
-        { label: 'Low', id: 'gemini-4-hydrogen-low' },
-        { label: 'Medium', id: 'gemini-4-hydrogen-medium' },
-        { label: 'High', id: 'gemini-4-hydrogen-high' },
-        { label: 'Extra High', id: 'gemini-4-hydrogen-xhigh' }
+        { label: 'Low', id: 'claude-sonnet-5-5-low' },
+        { label: 'Medium', id: 'claude-sonnet-5-5-medium' },
+        { label: 'High', id: 'claude-sonnet-5-5-high' }
       ]
     },
     {
@@ -72,24 +61,6 @@
         { label: 'Medium', id: 'claude-opus-5-5-medium' },
         { label: 'High', id: 'claude-opus-5-5-high' }
       ]
-    },
-    {
-      key: 'claude-sonnet-5-5',
-      name: 'Claude Sonnet 5.5',
-      recommended: false,
-      defaultEffort: 'Medium',
-      efforts: [
-        { label: 'Low', id: 'claude-sonnet-5-5-low' },
-        { label: 'Medium', id: 'claude-sonnet-5-5-medium' },
-        { label: 'High', id: 'claude-sonnet-5-5-high' }
-      ]
-    },
-    {
-      key: 'gpt-oss-120b',
-      name: 'GPT-OSS 120B (Medium)',
-      recommended: false,
-      singleId: 'gpt-oss-120b-medium',
-      efforts: []
     }
   ];
 
@@ -374,7 +345,7 @@
           quotaStyle: bootUserCfg.quotaStyle || boot.quotaStyle || 'segments',
           quotaOtherStyle: bootUserCfg.quotaOtherStyle || boot.quotaOtherStyle || 'lines',
           fonts: normalizeLocalFonts(bootUserCfg.fonts || boot.fonts),
-          promptSuggestionModel: bootUserCfg.promptSuggestionModel || 'gemini-3.8-flash-low',
+          promptSuggestionModel: bootUserCfg.promptSuggestionModel || 'gemini-4-hydrogen-low',
           sshHosts: Array.isArray(bootUserCfg.sshHosts) ? bootUserCfg.sshHosts.slice() : [],
           modules: Object.assign({}, MODULES, bootUserCfg.modules || {})
         },
@@ -477,9 +448,18 @@
             agyRecheck: '重新检测',
             agyRechecking: '检测中…',
             agyInstallDocs: '安装文档',
+            agyModelInvalid: '模型不可用',
+            agyAuthNeeded: '需要登录',
+            agyWorkerErr: '启动失败',
+            agyModelInvalidPre: '当前模型 ',
+            agyModelInvalidPost: ' 已不可用，请点击「刷新模型」后重新选择可用模型。',
+            agyAuthNeededDesc: 'agy 尚未登录或凭证已失效，请在终端运行 agy 完成登录后点击重试。',
+            agyWorkerErrDesc: 'agy 后台进程启动失败，请检查模型或网络后重试。',
+            agyRefreshModelsBtn: '刷新模型',
+            agyRetryBtn: '重试',
             suggestModelLbl: '预测模型',
             suggestModelDescPre: '由 ',
-            suggestModelDescPost: ' 自动按模型与档位分组，推荐 Gemini 3.8 Flash Low',
+            suggestModelDescPost: ' 自动分组，推荐 Gemini 4 Hydrogen Low',
             refreshModelsTitle: '重新拉取 agy models',
             menuModelsHdr: '模型',
             menuEffortHdr: '思考强度',
@@ -611,9 +591,18 @@
           agyRecheck: 'Re-detect',
           agyRechecking: 'Checking…',
           agyInstallDocs: 'Install docs',
+          agyModelInvalid: 'Model unavailable',
+          agyAuthNeeded: 'Sign in required',
+          agyWorkerErr: 'Worker error',
+          agyModelInvalidPre: 'Model ',
+          agyModelInvalidPost: ' is no longer available. Refresh models and choose another one.',
+          agyAuthNeededDesc: 'agy is not signed in. Run agy in your terminal to authenticate, then retry.',
+          agyWorkerErrDesc: 'agy worker failed to start. Check your model or network and retry.',
+          agyRefreshModelsBtn: 'Refresh models',
+          agyRetryBtn: 'Retry',
           suggestModelLbl: 'Suggestion Model',
-          suggestModelDescPre: 'Grouped automatically from ',
-          suggestModelDescPost: '; Gemini 3.8 Flash Low recommended',
+          suggestModelDescPre: 'From ',
+          suggestModelDescPost: '; Gemini 4 Hydrogen Low recommended',
           refreshModelsTitle: 'Refresh agy models',
           menuModelsHdr: 'Models',
           menuEffortHdr: 'Thinking effort',
@@ -932,9 +921,21 @@
         if (patch.modules) {
           Object.assign(uiState.config.modules, patch.modules);
           if (patch.modules.promptSuggestions === false) {
-            uiState.agyStatus = Object.assign({}, uiState.agyStatus, { running: false, ready: false, warmed: false });
+            uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
+              running: false,
+              starting: false,
+              ready: false,
+              warmed: false,
+              errorCode: '',
+              lastError: ''
+            });
           } else if (patch.modules.promptSuggestions === true && uiState.agyStatus.available) {
-            uiState.agyStatus = Object.assign({}, uiState.agyStatus, { running: true, warmed: false });
+            uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
+              running: true,
+              warmed: false,
+              errorCode: '',
+              lastError: ''
+            });
           }
         }
         if (patch.telemetryLayout) uiState.config.telemetryLayout = patch.telemetryLayout;
@@ -960,7 +961,12 @@
         if (patch.promptSuggestionModel) {
           uiState.config.promptSuggestionModel = patch.promptSuggestionModel;
           if (uiState.config.modules.promptSuggestions && uiState.agyStatus.available) {
-            uiState.agyStatus = Object.assign({}, uiState.agyStatus, { warmed: false, running: true });
+            uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
+              warmed: false,
+              running: true,
+              errorCode: '',
+              lastError: ''
+            });
           }
         }
         if (Array.isArray(patch.sshHosts)) {
@@ -984,11 +990,17 @@
           clearInterval(statusPollTimer);
           statusPollTimer = null;
         }
+        const agyHaltedWithErr =
+          (uiState.agyStatus.errorCode === 'invalid_model' || uiState.agyStatus.errorCode === 'auth') &&
+          !uiState.agyStatus.running &&
+          !uiState.agyStatus.starting &&
+          !uiState.agyStatus.warmed;
         const needPoll =
           Boolean(window.__ag_settings_tab_open) &&
           Boolean(activeDlg && activeDlg.isConnected) &&
           Boolean(uiState.config.modules.promptSuggestions) &&
           uiState.agyStatus.available !== false &&
+          !agyHaltedWithErr &&
           !uiState.agyStatus.warmed;
         if (!needPoll) return;
         statusPollTimer = setInterval(() => {
@@ -1045,6 +1057,16 @@
           const s = copy();
           recheckBtn.disabled = Boolean(refreshingModels);
           recheckBtn.textContent = refreshingModels ? s.agyRechecking : s.agyRecheck;
+        }
+        const retryBtn = document.getElementById('ag-s-retry-agy');
+        if (retryBtn) {
+          const s = copy();
+          retryBtn.disabled = Boolean(refreshingModels);
+          retryBtn.textContent = refreshingModels
+            ? s.agyRechecking
+            : uiState.agyStatus.errorCode === 'invalid_model'
+              ? s.agyRefreshModelsBtn
+              : s.agyRetryBtn;
         }
       }
 
@@ -1999,11 +2021,28 @@
         const savedActive = Boolean(window.__ag_settings_saved_until && Date.now() < window.__ag_settings_saved_until);
 
         const agyMissing = uiState.agyStatus.available === false;
+        const agyErrCode = String(uiState.agyStatus.errorCode || '');
+        const agyLastErr = String(uiState.agyStatus.lastError || '');
+        const agyHasErr =
+          psOn &&
+          !agyMissing &&
+          !uiState.agyStatus.warmed &&
+          !uiState.agyStatus.running &&
+          !uiState.agyStatus.starting &&
+          Boolean(agyErrCode || agyLastErr);
         let workerStatus = 'idle';
         let workerLabel = s.agyIdle;
         if (agyMissing) {
           workerStatus = 'missing';
           workerLabel = s.agyMissing;
+        } else if (agyHasErr) {
+          workerStatus = 'error';
+          workerLabel =
+            agyErrCode === 'invalid_model'
+              ? s.agyModelInvalid
+              : agyErrCode === 'auth'
+                ? s.agyAuthNeeded
+                : s.agyWorkerErr;
         } else if (psOn) {
           if (uiState.agyStatus.warmed) {
             workerStatus = 'ready';
@@ -2496,11 +2535,41 @@
               '</button>' +
               '</div>' +
               '</div>'
-            : '') +
-          '<div class="ag-s-subrow"' +
+            : agyHasErr
+              ? '<div id="ag-s-agy-error-banner" class="ag-s-agy-notice" role="status">' +
+                '<div class="ag-s-agy-notice-head">' +
+                '<div class="ag-s-agy-notice-text">' +
+                (agyErrCode === 'invalid_model'
+                  ? escHtml(s.agyModelInvalidPre) +
+                    '<span class="ag-s-mono">' +
+                    escHtml(cfg.promptSuggestionModel) +
+                    '</span>' +
+                    escHtml(s.agyModelInvalidPost)
+                  : agyErrCode === 'auth'
+                    ? escHtml(s.agyAuthNeededDesc)
+                    : escHtml(s.agyWorkerErrDesc)) +
+                '</div>' +
+                '<button type="button" id="ag-s-retry-agy" class="ag-s-btn-secondary ag-s-btn-compact"' +
+                (refreshingModels ? ' disabled' : '') +
+                '>' +
+                escHtml(
+                  refreshingModels
+                    ? s.agyRechecking
+                    : agyErrCode === 'invalid_model'
+                      ? s.agyRefreshModelsBtn
+                      : s.agyRetryBtn
+                ) +
+                '</button>' +
+                '</div>' +
+                (agyLastErr
+                  ? '<code class="ag-s-agy-err-detail">' + escHtml(agyLastErr) + '</code>'
+                  : '') +
+                '</div>'
+              : '') +
+          '<div class="ag-s-subrow ag-s-subrow-model"' +
           (psOn ? '' : ' hidden') +
           '>' +
-          '<div>' +
+          '<div class="ag-s-row-info">' +
           '<div class="ag-s-sub-label">' +
           escHtml(s.suggestModelLbl) +
           '</div>' +
@@ -2793,6 +2862,17 @@
             ev.stopPropagation();
             if (!refreshingModels) {
               fetchSettingsState({ includeModels: true, refreshModels: true });
+            }
+            return;
+          }
+
+          const retryAgyBtn = ev.target && ev.target.closest ? ev.target.closest('#ag-s-retry-agy') : null;
+          if (retryAgyBtn) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!refreshingModels) {
+              const needModelList = uiState.agyStatus.errorCode === 'invalid_model';
+              fetchSettingsState({ includeModels: needModelList, refreshModels: true });
             }
             return;
           }
