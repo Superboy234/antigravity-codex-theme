@@ -1905,6 +1905,125 @@ test('parseAgyModelsOutput prefers Gemini 4 Hydrogen as recommended and 75-setti
   h.cleanup();
 });
 
+test('75-settings-ui renders neutral standby pill without polling when worker sleeps lazily, and shows transparent quota/sleep copy', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+  // 1. ZH UI: enabled + available + idle worker -> neutral standby pill, zero 1.5s polling
+  const hZh = createSettingsUiHarness();
+  let zhIntervals = 0;
+  let zhCleared = 0;
+  hZh.sandbox.setInterval = () => {
+    zhIntervals += 1;
+    return zhIntervals;
+  };
+  hZh.sandbox.clearInterval = () => {
+    zhCleared += 1;
+  };
+  hZh.mount('1.5.5-stable-standby-zh', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true }
+  });
+  const initZh = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(initZh);
+  zhIntervals = 0;
+  hZh.sandbox.__ag_on_settings_state(initZh.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: {
+      available: true,
+      enabled: true,
+      running: false,
+      starting: false,
+      standby: true,
+      ready: false,
+      warmed: false,
+      activeModel: ''
+    }
+  });
+  await flushMicrotasks();
+  let html = hZh.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?按需待命/);
+  assert.doesNotMatch(html, /预热中…/);
+  assert.ok(html.includes('复用当前账号额度'), 'ZH subtitle should disclose account quota reuse');
+  assert.ok(html.includes('按需启动'), 'ZH subtitle should disclose lazy start');
+  assert.ok(html.includes('闲置 12 分钟自动休眠'), 'ZH subtitle should disclose 12-min idle sleep');
+  assert.equal(zhIntervals, 0, 'Must NOT keep 1.5s status polling running while in standby');
+
+  // Actively warming (`starting: true`) resumes warming pill + 1.5s polling
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-refresh-models');
+  const warmReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hZh.sandbox.__ag_on_settings_state(warmReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: false, starting: true, standby: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  assert.match(hZh.getPaneHtml(), /class="ag-s-worker-pill" data-status="warming">[\s\S]*?预热中…/);
+  assert.equal(zhIntervals, 1, 'Warming state must poll status every 1.5s');
+
+  // Transition to warmed stops polling and renders green ready pill
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-refresh-models');
+  const readyReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  const prevCleared = zhCleared;
+  hZh.sandbox.__ag_on_settings_state(readyReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: true, starting: false, standby: false, ready: true, warmed: true, activeModel: 'gemini-4-hydrogen-low' }
+  });
+  await flushMicrotasks();
+  assert.match(hZh.getPaneHtml(), /class="ag-s-worker-pill" data-status="ready">[\s\S]*?agy 就绪/);
+  assert.ok(zhCleared > prevCleared, 'Ready state must clear active status poller');
+  assert.equal(zhIntervals, 1, 'Ready state must not re-arm status poller');
+  hZh.cleanup();
+
+  // 2. EN UI: standby pill + transparent English copy + optimistic toggle stays in standby without polling
+  const hEn = createSettingsUiHarness();
+  let enIntervals = 0;
+  hEn.sandbox.setInterval = () => {
+    enIntervals += 1;
+    return enIntervals;
+  };
+  hEn.mount('1.5.5-stable-standby-en', {
+    platform: 'darwin',
+    modules: { i18n: false, promptSuggestions: false }
+  });
+  const initEn = hEn.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hEn.sandbox.__ag_on_settings_state(initEn.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: false, promptSuggestions: false } },
+    agyStatus: { available: true, running: false, starting: false, standby: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  assert.match(hEn.getPaneHtml(), /class="ag-s-worker-pill" data-status="idle">[\s\S]*?Stopped/);
+
+  enIntervals = 0;
+  hEn.bindingCalls.length = 0;
+  hEn.sandbox.__agUpdateSettings = (raw) => {
+    hEn.bindingCalls.push({ name: '__agUpdateSettings', payload: JSON.parse(raw) });
+  };
+  const pane = hEn.sandbox.document.getElementById('ag-settings-pane');
+  const mockSwitch = {
+    checked: true,
+    getAttribute: (k) => (k === 'data-bind-mod' ? 'promptSuggestions' : null)
+  };
+  pane.dispatch('change', {
+    target: {
+      closest: (sel) => (sel === 'input.ag-s-switch[data-bind-mod]' ? mockSwitch : null)
+    }
+  });
+  const updCall = hEn.bindingCalls.find((c) => c.name === '__agUpdateSettings');
+  assert.deepEqual(updCall?.payload?.patch, { modules: { promptSuggestions: true } });
+  html = hEn.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?Standby/);
+  assert.ok(html.includes('current account quota'), 'EN subtitle should disclose account quota reuse');
+  assert.ok(html.includes('on demand'), 'EN subtitle should disclose lazy start');
+  assert.ok(html.includes('12 min idle'), 'EN subtitle should disclose 12-min idle sleep');
+  assert.equal(enIntervals, 0, 'Optimistic toggle ON must stay in standby without starting polling');
+  hEn.cleanup();
+});
+
 test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and clears __ag_on_route_change (Global-A)', () => {
   const code = ['00-head.js', '90-tail.js']
     .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))

@@ -433,9 +433,10 @@
             modSuggest: '输入框下一句预测',
             modSuggestDescPre: '回复结束后预测下一句指令，按 ',
             modSuggestDescMid: ' 或 ',
-            modSuggestDescPost: ' 补全（开启后后台常驻 ',
-            modSuggestDescEnd: ' 进程）',
+            modSuggestDescPost: ' 补全（复用当前账号额度，首次触发时按需启动 ',
+            modSuggestDescEnd: '，闲置 12 分钟自动休眠）',
             agyIdle: '未启动',
+            agyStandby: '按需待命',
             agyWarming: '预热中…',
             agyReady: 'agy 就绪',
             agyMissing: '未检测到 agy',
@@ -576,9 +577,10 @@
           modSuggest: 'Prompt Suggestions',
           modSuggestDescPre: 'Predicts the next prompt after each turn; press ',
           modSuggestDescMid: ' or ',
-          modSuggestDescPost: ' to accept (runs a background ',
-          modSuggestDescEnd: ' worker when enabled)',
+          modSuggestDescPost: ' to accept (uses your current account quota; starts ',
+          modSuggestDescEnd: ' on demand and sleeps after 12 min idle)',
           agyIdle: 'Stopped',
+          agyStandby: 'Standby',
           agyWarming: 'Warming up…',
           agyReady: 'agy Ready',
           agyMissing: 'agy not found',
@@ -924,6 +926,7 @@
             uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
               running: false,
               starting: false,
+              standby: false,
               ready: false,
               warmed: false,
               errorCode: '',
@@ -931,7 +934,10 @@
             });
           } else if (patch.modules.promptSuggestions === true && uiState.agyStatus.available) {
             uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
-              running: true,
+              running: false,
+              starting: false,
+              standby: true,
+              ready: false,
               warmed: false,
               errorCode: '',
               lastError: ''
@@ -962,8 +968,11 @@
           uiState.config.promptSuggestionModel = patch.promptSuggestionModel;
           if (uiState.config.modules.promptSuggestions && uiState.agyStatus.available) {
             uiState.agyStatus = Object.assign({}, uiState.agyStatus, {
+              running: false,
+              starting: false,
+              standby: true,
+              ready: false,
               warmed: false,
-              running: true,
               errorCode: '',
               lastError: ''
             });
@@ -990,18 +999,27 @@
           clearInterval(statusPollTimer);
           statusPollTimer = null;
         }
+        const st = uiState.agyStatus || {};
         const agyHaltedWithErr =
-          (uiState.agyStatus.errorCode === 'invalid_model' || uiState.agyStatus.errorCode === 'auth') &&
-          !uiState.agyStatus.running &&
-          !uiState.agyStatus.starting &&
-          !uiState.agyStatus.warmed;
+          (st.errorCode === 'invalid_model' || st.errorCode === 'auth') &&
+          !st.running &&
+          !st.starting &&
+          !st.warmed;
+        const agyStandby =
+          !st.running &&
+          !st.starting &&
+          !st.ready &&
+          !st.warmed &&
+          !st.errorCode &&
+          !st.lastError;
         const needPoll =
           Boolean(window.__ag_settings_tab_open) &&
           Boolean(activeDlg && activeDlg.isConnected) &&
           Boolean(uiState.config.modules.promptSuggestions) &&
-          uiState.agyStatus.available !== false &&
+          st.available !== false &&
           !agyHaltedWithErr &&
-          !uiState.agyStatus.warmed;
+          !agyStandby &&
+          !st.warmed;
         if (!needPoll) return;
         statusPollTimer = setInterval(() => {
           if (disposed || !window.__ag_settings_tab_open || !activeDlg || !activeDlg.isConnected) {
@@ -2023,6 +2041,11 @@
         const agyMissing = uiState.agyStatus.available === false;
         const agyErrCode = String(uiState.agyStatus.errorCode || '');
         const agyLastErr = String(uiState.agyStatus.lastError || '');
+        const agyWarmingActive = Boolean(
+          uiState.agyStatus.starting ||
+            (uiState.agyStatus.running && !uiState.agyStatus.warmed) ||
+            (uiState.agyStatus.ready && !uiState.agyStatus.warmed)
+        );
         const agyHasErr =
           psOn &&
           !agyMissing &&
@@ -2047,9 +2070,12 @@
           if (uiState.agyStatus.warmed) {
             workerStatus = 'ready';
             workerLabel = s.agyReady;
-          } else {
+          } else if (agyWarmingActive) {
             workerStatus = 'warming';
             workerLabel = s.agyWarming;
+          } else {
+            workerStatus = 'standby';
+            workerLabel = s.agyStandby;
           }
         }
         const agyInstallCmd = getAgyInstallCommand();
