@@ -1163,3 +1163,57 @@ test('Antigravity 2.38.0: localizes context indicator, model selector effort hea
     h.cleanup();
   }
 });
+
+test('60-i18n-engine excludes code/diff containers (.code-line, .code-block, .cm-editor, etc.) from translation', () => {
+  const codeContainers = [
+    '.code-line',
+    '.line-content',
+    '.code-block',
+    '[class*="language-"]',
+    '.cm-editor',
+    '.cm-content',
+    '.cm-line',
+    '[data-testid="code-gutter-diff"]'
+  ];
+  const uiNoneNode = {
+    nodeType: 3,
+    nodeValue: 'None',
+    parentElement: mkEl()
+  };
+
+  const h = runI18nHarness({ nodes: [uiNoneNode] });
+  try {
+    assert.equal(uiNoneNode.nodeValue, '无', 'Normal UI "None" outside code/diff containers should still translate to "无"');
+
+    const codeNodes = codeContainers.map((sel) => ({
+      nodeType: 3,
+      nodeValue: 'None',
+      isConnected: true,
+      parentElement: mkEl({ closestMatchers: [sel] })
+    }));
+    const obs = h.observerInstances[0];
+    obs.trigger(codeNodes.map((n) => ({ type: 'characterData', target: n })));
+    assert.equal(h.pendingRafs.size, 0, 'characterData inside excluded code/diff containers must not schedule translation');
+
+    // Also verify childList addition of a code/diff container element is rejected by scanAndTranslate
+    const containerEls = codeContainers.map((sel) =>
+      mkEl({
+        closestMatchers: [sel, (s) => s.includes(sel)]
+      })
+    );
+    obs.trigger(containerEls.map((el) => ({ type: 'childList', target: h.bodyEl, addedNodes: [el] })));
+    for (const entry of Array.from(h.pendingRafs.values())) {
+      entry.fn();
+    }
+
+    for (let i = 0; i < codeContainers.length; i++) {
+      assert.equal(
+        codeNodes[i].nodeValue,
+        'None',
+        `Code/diff container ${codeContainers[i]} must keep "None" untranslated`
+      );
+    }
+  } finally {
+    h.cleanup();
+  }
+});
