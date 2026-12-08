@@ -412,6 +412,57 @@ function isDisallowedStepUpdate(su) {
   return true;
 }
 
+function isChildAlive(child) {
+  return Boolean(
+    child &&
+    (child.exitCode === null || child.exitCode === undefined) &&
+    (child.signalCode === null || child.signalCode === undefined)
+  );
+}
+
+function killWindowsProcessTree(
+  pid,
+  {
+    sync = false,
+    allowRealTaskkill = true,
+    winTreeKillImpl = null,
+    onAsyncFailure = null
+  } = {}
+) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (typeof winTreeKillImpl === 'function') {
+    try {
+      return winTreeKillImpl(pid, { sync: Boolean(sync) }) !== false;
+    } catch {
+      return false;
+    }
+  }
+  if (!allowRealTaskkill) return false;
+  const args = ['/PID', String(pid), '/T', '/F'];
+  if (sync) {
+    try {
+      const res = spawnSync('taskkill', args, {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000
+      });
+      return !res?.error && res?.status === 0;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    execFile('taskkill', args, { windowsHide: true, timeout: 4000 }, (err) => {
+      if (err && typeof onAsyncFailure === 'function') {
+        onAsyncFailure(err);
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function cleanAgyConversation(
   bin,
   conversationId,
@@ -419,6 +470,7 @@ export function cleanAgyConversation(
     platform = process.platform,
     spawnImpl = spawn,
     processKillImpl = null,
+    winTreeKillImpl = null,
     timeoutMs = CLEAN_CONVERSATION_TIMEOUT_MS
   } = {}
 ) {
@@ -457,11 +509,21 @@ export function cleanAgyConversation(
   }
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
     const killTimer = setTimeout(() => {
-      const alive =
-        (cleaner.exitCode === null || cleaner.exitCode === undefined) &&
-        (cleaner.signalCode === null || cleaner.signalCode === undefined);
-      if (!alive) return;
-      if (!isWin && Number.isInteger(cleaner.pid) && cleaner.pid > 0) {
+      if (!isChildAlive(cleaner)) return;
+      if (isWin) {
+        const dispatched = killWindowsProcessTree(cleaner.pid, {
+          sync: false,
+          allowRealTaskkill: spawnImpl === spawn,
+          winTreeKillImpl,
+          onAsyncFailure: () => {
+            if (!isChildAlive(cleaner)) return;
+            try {
+              cleaner.kill?.('SIGKILL');
+            } catch {}
+          }
+        });
+        if (dispatched) return;
+      } else if (Number.isInteger(cleaner.pid) && cleaner.pid > 0) {
         const killFn = typeof processKillImpl === 'function' ? processKillImpl : process.kill;
         try {
           killFn(-cleaner.pid, 'SIGKILL');
@@ -496,6 +558,7 @@ export function createPromptSuggestionEngine({
   spawnImpl = spawn,
   execFileImpl = execFileAsync,
   processKillImpl = null,
+  winTreeKillImpl = null,
   cleanConversationImpl = null,
   stopKillTimeoutMs = STOP_KILL_TIMEOUT_MS,
   restartGraceMs = RESTART_GRACE_MS,
@@ -622,6 +685,41 @@ export function createPromptSuggestionEngine({
     return true;
   }
 
+  function forceTerminateChild(child, { sync = false, onFallbackError = null } = {}) {
+    if (!child) return false;
+    const isWin = platform === 'win32';
+    if (isWin) {
+      const dispatched = killWindowsProcessTree(child.pid, {
+        sync,
+        allowRealTaskkill: spawnImpl === spawn,
+        winTreeKillImpl,
+        onAsyncFailure: () => {
+          if (!isChildAlive(child)) return;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            if (typeof onFallbackError === 'function') onFallbackError();
+          }
+        }
+      });
+      if (dispatched) return true;
+      try {
+        child.kill('SIGKILL');
+        return true;
+      } catch {
+        if (typeof onFallbackError === 'function') onFallbackError();
+        return false;
+      }
+    }
+    try {
+      signalChild(child, 'SIGKILL');
+      return true;
+    } catch {
+      if (typeof onFallbackError === 'function') onFallbackError();
+      return false;
+    }
+  }
+
   function recordChildConversationId(child, rawCid) {
     if (!child || typeof rawCid !== 'string') return;
     const cid = rawCid.trim();
@@ -654,6 +752,7 @@ export function createPromptSuggestionEngine({
     cleanAgyConversation(bin, cid, {
       platform,
       processKillImpl,
+      winTreeKillImpl,
       timeoutMs: cleanConversationTimeoutMs
     });
   }
@@ -733,46 +832,33 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function retireChild(child, { wantRestart = false } = {}) {
+  function retireChild(child, { wantRestart = false, forceImmediate = false, syncTerminate = false } = {}) {
     if (!child) return;
     if (wantRestart) pendingStart = true;
 
-    const alreadyExited =
-      (child.exitCode !== null && child.exitCode !== undefined) ||
-      (child.signalCode !== null && child.signalCode !== undefined);
-    if (alreadyExited) {
+    if (!isChildAlive(child)) {
       clearStoppingChild(child);
       maybeScheduleAfterStopping();
       return;
     }
 
+    const finalizeStopped = () => {
+      if (!stoppingProcs.has(child)) return;
+      clearStoppingChild(child);
+      maybeScheduleAfterStopping();
+    };
+
     if (!stoppingProcs.has(child)) {
       stoppingProcs.add(child);
-      const finalizeStopped = () => {
-        if (!stoppingProcs.has(child)) return;
-        clearStoppingChild(child);
-        maybeScheduleAfterStopping();
-      };
       if (typeof child.once === 'function') {
         child.once('exit', finalizeStopped);
         child.once('close', finalizeStopped);
       }
       const killTimer = setTimeout(() => {
         stoppingKillTimers.delete(child);
-        const stillAlive =
-          (child.exitCode === null || child.exitCode === undefined) &&
-          (child.signalCode === null || child.signalCode === undefined);
-        if (stillAlive) {
-          let killThrew = false;
-          try {
-            signalChild(child, 'SIGKILL');
-          } catch {
-            killThrew = true;
-          }
-          if (killThrew) {
-            finalizeStopped();
-            return;
-          }
+        if (isChildAlive(child)) {
+          const ok = forceTerminateChild(child, { sync: false, onFallbackError: finalizeStopped });
+          if (!ok) return;
         } else {
           finalizeStopped();
           return;
@@ -781,6 +867,31 @@ export function createPromptSuggestionEngine({
       }, stopKillTimeoutMs);
       if (typeof killTimer.unref === 'function') killTimer.unref();
       stoppingKillTimers.set(child, killTimer);
+    }
+
+    if (platform === 'win32') {
+      // On Windows, `child.kill('SIGTERM')` calls Win32 TerminateProcess() immediately on the
+      // worker alone without terminating its MCP child process tree (e.g. multiagents/bun/python).
+      // Ending stdin lets `agy --input-format stream-json` shut down gracefully and tear down its
+      // own MCP servers; if it cannot exit gracefully (or immediate/sync termination is requested),
+      // terminate the entire process tree via `taskkill /PID <pid> /T /F`.
+      let stdinEnded = false;
+      try {
+        if (child.stdin && !child.stdin.destroyed && typeof child.stdin.end === 'function') {
+          child.stdin.end();
+          stdinEnded = true;
+        }
+      } catch {
+        stdinEnded = false;
+      }
+      if (forceImmediate || syncTerminate || !stdinEnded) {
+        forceTerminateChild(child, { sync: Boolean(syncTerminate), onFallbackError: finalizeStopped });
+        if (syncTerminate) {
+          destroyChildStreams(child);
+          cleanupChildSettingsDir(child);
+        }
+      }
+      return;
     }
 
     try { child.stdin?.end?.(); } catch {}
@@ -796,7 +907,13 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function stop({ wantRestart = false, terminateAll = false, preserveQueue = false, restartDelayMs = null } = {}) {
+  function stop({
+    wantRestart = false,
+    terminateAll = false,
+    preserveQueue = false,
+    restartDelayMs = null,
+    forceImmediate = false
+  } = {}) {
     clearIdleTimer();
     if (restartTimer) {
       clearTimeout(restartTimer);
@@ -825,7 +942,11 @@ export function createPromptSuggestionEngine({
       flushQueueUncompleted();
     }
     if (old) {
-      retireChild(old, { wantRestart });
+      retireChild(old, {
+        wantRestart,
+        forceImmediate: Boolean(forceImmediate || terminateAll),
+        syncTerminate: Boolean(terminateAll)
+      });
     } else if (wantRestart && stoppingProcs.size === 0 && isEnabled()) {
       pendingStart = false;
       const delay = pendingStartDelayMs !== null ? pendingStartDelayMs : restartGraceMs;
@@ -836,7 +957,13 @@ export function createPromptSuggestionEngine({
       for (const lingering of [...stoppingProcs]) {
         if (lingering === old) continue;
         try { lingering.stdin?.end?.(); } catch {}
-        try { signalChild(lingering, 'SIGTERM'); } catch {}
+        if (platform === 'win32') {
+          forceTerminateChild(lingering, { sync: true });
+          destroyChildStreams(lingering);
+          cleanupChildSettingsDir(lingering);
+        } else {
+          try { signalChild(lingering, 'SIGTERM'); } catch {}
+        }
       }
     }
   }
@@ -1122,10 +1249,10 @@ export function createPromptSuggestionEngine({
             if (wasWarmup) {
               childFailed = true;
               recordWorkerError('agy attempted disallowed tool call during warmup', model);
-              stop({ wantRestart: false, preserveQueue: false });
+              stop({ wantRestart: false, preserveQueue: false, forceImmediate: true });
             } else {
               const keepQueued = queue.length > 0 && isEnabled();
-              stop({ wantRestart: keepQueued, preserveQueue: keepQueued });
+              stop({ wantRestart: keepQueued, preserveQueue: keepQueued, forceImmediate: true });
             }
             return;
           }
@@ -1349,7 +1476,7 @@ export function createPromptSuggestionEngine({
   }
 
   async function listModels({ force = false } = {}) {
-    const now = Date.now();
+    const curMs = now();
     const bin = getAgyBin({ refresh: force });
     if (!bin) {
       return {
@@ -1358,7 +1485,7 @@ export function createPromptSuggestionEngine({
         families: DEFAULT_MODEL_FAMILIES
       };
     }
-    if (!force && modelsCache && now - modelsCacheAt < MODELS_CACHE_TTL_MS) {
+    if (!force && modelsCache && curMs - modelsCacheAt < MODELS_CACHE_TTL_MS) {
       return {
         available: true,
         fetched: true,
@@ -1370,7 +1497,7 @@ export function createPromptSuggestionEngine({
 
     modelsInFlight = (async () => {
       try {
-        const isWin = process.platform === 'win32';
+        const isWin = platform === 'win32';
         const extraPath = isWin
           ? ''
           : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
@@ -1389,7 +1516,7 @@ export function createPromptSuggestionEngine({
         const parsed = parseAgyModelsOutput(stdout);
         if (parsed.length > 0) {
           modelsCache = parsed;
-          modelsCacheAt = Date.now();
+          modelsCacheAt = now();
           return {
             available: true,
             fetched: true,

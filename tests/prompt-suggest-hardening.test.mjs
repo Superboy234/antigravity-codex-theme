@@ -152,6 +152,7 @@ test('runtime step_update with tool or non-empty subagent_info aborts turn uncac
     modules: { promptSuggestions: true }
   };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args, opts) => {
@@ -264,6 +265,7 @@ test('runtime step_update with tool or non-empty subagent_info aborts turn uncac
 test('tool event during warmup stops with worker_error and halts retry loop', () => {
   const spawned = [];
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args, opts) => {
@@ -286,7 +288,7 @@ test('tool event during warmup stops with worker_error and halts retry loop', ()
   w1.finishExit(0, 'SIGTERM');
 });
 
-test('POSIX spawns detached and signals process group (-pid) for SIGTERM & SIGKILL, falling back to child.kill on ESRCH/EPERM/missing pid, while Windows keeps direct kill', async () => {
+test('POSIX spawns detached and signals process group (-pid) for SIGTERM & SIGKILL, falling back to child.kill on ESRCH/EPERM/missing pid, while Windows closes stdin gracefully before taskkill /T /F escalation', async () => {
   // 1) POSIX happy path: detached: true, group kill -pid on SIGTERM and SIGKILL
   const posixKills = [];
   const posixSpawned = [];
@@ -343,8 +345,9 @@ test('POSIX spawns detached and signals process group (-pid) for SIGTERM & SIGKI
     fallbackSpawned[0].finishExit(null, 'SIGKILL');
   }
 
-  // 3) Windows: omits detached, preserves windowsHide + shell for .cmd, calls child.kill directly
+  // 3) Windows: omits detached, preserves windowsHide + shell for .cmd, ends stdin gracefully without immediate TerminateProcess, and escalates to tree kill on timeout
   const winKills = [];
+  const winTreeKills = [];
   const winSpawned = [];
   const winEngine = createPromptSuggestionEngine({
     platform: 'win32',
@@ -355,7 +358,12 @@ test('POSIX spawns detached and signals process group (-pid) for SIGTERM & SIGKI
       winSpawned.push(c);
       return c;
     },
-    processKillImpl: (pid, sig) => winKills.push({ pid, sig })
+    processKillImpl: (pid, sig) => winKills.push({ pid, sig }),
+    winTreeKillImpl: (pid, opts) => {
+      winTreeKills.push({ pid, sync: Boolean(opts && opts.sync) });
+      return true;
+    },
+    stopKillTimeoutMs: 25
   });
   winEngine.syncState({ eagerStart: true });
   assert.equal(winSpawned[0].spawnOpts.detached, undefined);
@@ -363,14 +371,20 @@ test('POSIX spawns detached and signals process group (-pid) for SIGTERM & SIGKI
   assert.equal(winSpawned[0].spawnOpts.windowsHide, true);
   winEngine.stop();
   assert.deepEqual(winKills, [], 'Windows must never call POSIX negative-pid group kill');
-  assert.deepEqual(winSpawned[0].signals, ['SIGTERM']);
-  winSpawned[0].finishExit(0, 'SIGTERM');
+  assert.equal(winSpawned[0].stdin.ended, true, 'Windows graceful stop must end stdin so agy tears down MCP servers');
+  assert.deepEqual(winSpawned[0].signals, [], 'Windows must not call child.kill(SIGTERM) immediately (TerminateProcess orphans MCP children)');
+  assert.deepEqual(winTreeKills, [], 'Windows must wait for graceful exit before escalating to taskkill /T /F');
+  await wait(45);
+  assert.deepEqual(winTreeKills, [{ pid: 6161, sync: false }], 'Windows watchdog must escalate hung worker to tree kill');
+  assert.deepEqual(winSpawned[0].signals, [], 'should not double-signal child.kill when Windows tree kill succeeds');
+  winSpawned[0].finishExit(1, null);
 });
 
 test('conversation .db cleanup validates UUID, deduplicates, runs only after exit (including crash), and default rotation occurs at 12 turns', async () => {
   const spawned = [];
   const cleaned = [];
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
     resolveBin: () => '/opt/homebrew/bin/agy',
     spawnImpl: (bin, args, opts) => {
@@ -474,6 +488,7 @@ test('lazy start skips routine syncState spawns, sleeps on idle with .db cleanup
     modules: { promptSuggestions: true }
   };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args, opts) => {
@@ -677,6 +692,7 @@ test('cdp-bridge keeps worker in lazy standby on routine Settings open and toggl
       ]
     };
     const engine = createPromptSuggestionEngine({
+      platform: 'darwin',
       getConfig: () => cfg,
       resolveBin: () => '/opt/homebrew/bin/agy',
       spawnImpl: (bin, args, opts) => {
@@ -1122,5 +1138,176 @@ test('transient startup EOF silently retries once, preserves queued suggestion, 
     for (const c of spawned) {
       if (c.exitCode === null) c.finishExit(0);
     }
+  }
+});
+
+test('Windows worker retirement avoids TerminateProcess orphan leaks and uses process-tree kill for timeouts, disallowed tools, terminateAll, and cleaner timeouts', async () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-win-tree-'));
+  try {
+    // 1) Normal turn rotation on Windows: ends stdin cleanly, lets agy exit with code 0 without invoking taskkill or child.kill
+    const treeKills1 = [];
+    const spawned1 = [];
+    let fakeNow = 10000;
+    const eng1 = createPromptSuggestionEngine({
+      platform: 'win32',
+      tmpDir: baseTmp,
+      getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+      resolveBin: () => 'C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe',
+      spawnImpl: (bin, args, opts) => {
+        const c = createMockChild(bin, args, opts, { pid: 8100 + spawned1.length });
+        spawned1.push(c);
+        return c;
+      },
+      winTreeKillImpl: (pid, opts) => {
+        treeKills1.push({ pid, sync: Boolean(opts?.sync) });
+        return true;
+      },
+      execFileImpl: async (_bin, _args, opts) => {
+        assert.equal(opts.shell, false);
+        return { stdout: 'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n' };
+      },
+      cleanConversationImpl: () => true,
+      maxTurnsPerWorker: 1,
+      stopKillTimeoutMs: 40,
+      restartGraceMs: 10,
+      now: () => fakeNow
+    });
+
+    // Verify listModels uses injected now() & platform
+    const m1 = await eng1.listModels();
+    assert.equal(m1.fetched, true);
+    assert.equal(m1.cached, false);
+    fakeNow += 1000;
+    const m2 = await eng1.listModels();
+    assert.equal(m2.cached, true);
+
+    const pTurn = eng1.suggestWithMeta({
+      fingerprint: 'fp-win-rot',
+      conversationId: 'c-win-1',
+      lastUser: 'hello',
+      lastAssistant: 'done'
+    });
+    warmWorker(spawned1[0], UUID_A);
+    spawned1[0].emitStdout({ event: 'result', conversation_id: UUID_A, result: { status: 'OK', response: 'Next step' } });
+    assert.deepEqual(await pTurn, { completed: true, suggestion: 'Next step' });
+    assert.equal(spawned1[0].stdin.ended, true);
+    assert.deepEqual(spawned1[0].signals, [], 'routine rotation on Windows must not call child.kill(SIGTERM)');
+    assert.deepEqual(treeKills1, [], 'graceful Windows exit must not need taskkill');
+    spawned1[0].finishExit(0, null);
+    await wait(25);
+    assert.equal(spawned1.length, 2, 'replacement worker spawns after graceful Windows exit');
+
+    // 2) Disallowed tool call on Windows -> immediate async process-tree kill (do not wait for stopKillTimeoutMs)
+    warmWorker(spawned1[1], UUID_B);
+    const pBad = eng1.suggestWithMeta({
+      fingerprint: 'fp-win-tool',
+      conversationId: 'c-win-2',
+      lastUser: 'bad',
+      lastAssistant: 'run shell'
+    });
+    spawned1[1].emitStdout({
+      event: 'step_update',
+      step_update: { conversation_id: UUID_B, step_type: 'tool', tool_name: 'run_command' }
+    });
+    assert.deepEqual(await pBad, { completed: false, suggestion: '' });
+    assert.deepEqual(treeKills1, [{ pid: 8101, sync: false }], 'disallowed tool call on Windows must immediately tree-kill');
+    spawned1[1].finishExit(1, null);
+
+    // 3) stop({ terminateAll: true }) on Windows -> synchronous tree kill for both active and lingering workers + cleans .cmd temp settings dir
+    const treeKills2 = [];
+    const spawned2 = [];
+    const eng2 = createPromptSuggestionEngine({
+      platform: 'win32',
+      tmpDir: baseTmp,
+      getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+      resolveBin: () => 'C:\\Users\\demo\\agy.cmd',
+      spawnImpl: (bin, args, opts) => {
+        const c = createMockChild(bin, args, opts, { pid: 8200 + spawned2.length });
+        spawned2.push(c);
+        return c;
+      },
+      winTreeKillImpl: (pid, opts) => {
+        treeKills2.push({ pid, sync: Boolean(opts?.sync) });
+        return true;
+      },
+      stopKillTimeoutMs: 500
+    });
+    eng2.syncState({ eagerStart: true });
+    assert.equal(spawned2.length, 1);
+    const cmdArg = spawned2[0].args[spawned2[0].args.indexOf('--settings') + 1];
+    const settingsDir = path.dirname(cmdArg.replace(/^"|"$/g, ''));
+    assert.equal(fs.existsSync(settingsDir), true);
+
+    // Put worker 0 into graceful stopping state, then force terminateAll (simulating daemon exit)
+    eng2.stop({ wantRestart: false });
+    assert.deepEqual(treeKills2, []);
+    eng2.stop({ terminateAll: true });
+    assert.deepEqual(treeKills2, [{ pid: 8200, sync: true }], 'terminateAll on Windows must synchronously tree-kill lingering worker');
+    assert.equal(fs.existsSync(settingsDir), false, 'sync terminateAll must clean up temp settings dir even if exit event never fires');
+    spawned2[0].finishExit(1, null);
+
+    // 4) Fallback to child.kill(SIGKILL) when winTreeKillImpl fails OR stdin is already destroyed
+    const spawned3 = [];
+    const eng3 = createPromptSuggestionEngine({
+      platform: 'win32',
+      getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+      resolveBin: () => 'C:\\Users\\demo\\agy.exe',
+      spawnImpl: (bin, args, opts) => {
+        const c = createMockChild(bin, args, opts, { pid: 8300 });
+        spawned3.push(c);
+        return c;
+      },
+      winTreeKillImpl: () => false,
+      stopKillTimeoutMs: 500
+    });
+    eng3.syncState({ eagerStart: true });
+    spawned3[0].stdin.destroyed = true;
+    eng3.stop();
+    assert.deepEqual(spawned3[0].signals, ['SIGKILL'], 'destroyed stdin + failed tree kill must immediately fall back to SIGKILL');
+    spawned3[0].finishExit(1, null);
+
+    // 5) cleanAgyConversation timeout on Windows -> calls winTreeKillImpl first, falls back to SIGKILL when false
+    const cleanerTreeKills = [];
+    const cleaners = [];
+    assert.equal(
+      cleanAgyConversation('C:\\Users\\demo\\agy.cmd', UUID_A, {
+        platform: 'win32',
+        timeoutMs: 20,
+        spawnImpl: (bin, args, opts) => {
+          const c = createMockChild(bin, args, opts, { pid: 8400 });
+          cleaners.push(c);
+          return c;
+        },
+        winTreeKillImpl: (pid, opts) => {
+          cleanerTreeKills.push({ pid, sync: Boolean(opts?.sync) });
+          return true;
+        }
+      }),
+      true
+    );
+    await wait(40);
+    assert.deepEqual(cleanerTreeKills, [{ pid: 8400, sync: false }]);
+    assert.deepEqual(cleaners[0].signals, []);
+    cleaners[0].finishExit(1, null);
+
+    const cleanersFallback = [];
+    assert.equal(
+      cleanAgyConversation('C:\\Users\\demo\\agy.cmd', UUID_B, {
+        platform: 'win32',
+        timeoutMs: 20,
+        spawnImpl: (bin, args, opts) => {
+          const c = createMockChild(bin, args, opts, { pid: 8401 });
+          cleanersFallback.push(c);
+          return c;
+        },
+        winTreeKillImpl: () => false
+      }),
+      true
+    );
+    await wait(40);
+    assert.deepEqual(cleanersFallback[0].signals, ['SIGKILL']);
+    cleanersFallback[0].finishExit(1, null);
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });

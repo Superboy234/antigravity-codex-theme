@@ -115,6 +115,7 @@ test('worker rotation waits for old agy exit, ignores stale events, and never le
     modules: { promptSuggestions: true }
   };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args) => {
@@ -194,6 +195,7 @@ test('stop() escalates to SIGKILL when a hung agy worker ignores SIGTERM', async
     modules: { promptSuggestions: true }
   };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args) => {
@@ -232,6 +234,7 @@ test('model switch serializes teardown before spawning new model and disabling d
     modules: { promptSuggestions: true }
   };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args) => {
@@ -2118,6 +2121,7 @@ test('16-E backend: turn-limit rotation preserves queued requests for replacemen
   const spawned = [];
   const cfg = { enabled: true, modules: { promptSuggestions: true } };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => cfg,
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (bin, args) => {
