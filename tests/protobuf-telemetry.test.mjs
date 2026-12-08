@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 process.env.AG_DAEMON_LIBRARY = '1';
 
@@ -23,6 +24,7 @@ const {
   fmtTok,
   computeSegPcts,
   buildInlineTelemetryHtml,
+  formatTurnModelName,
   buildTurnSummaries
 } = await import('../core/daemon/telemetry-renderer.mjs');
 
@@ -249,4 +251,167 @@ test('buildTurnSummaries filters buffered sub-steps (<0.5s or >1000 tok/s) while
   ];
   const fastTurns = buildTurnSummaries(fastModel, [1], 0, 256000);
   assert.equal(fastTurns[0].tps, 650);
+  assert.equal(fastTurns[0].byModel, undefined, 'single-model turn omits byModel');
+});
+
+test('formatTurnModelName and buildTurnSummaries produce per-model byModel breakdown for multi-model and Orchestrator turns', () => {
+  assert.equal(
+    formatTurnModelName([{ modelName: 'Orchestrator (Carbon)' }, { modelName: 'Gemini 4 Hydrogen (Orchestrator)' }]),
+    'Orchestrator (Carbon) → Gemini 4 Hydrogen'
+  );
+  assert.equal(
+    formatTurnModelName([
+      { modelName: 'Orchestrator (Carbon)' },
+      { modelName: 'Gemini 4 Hydrogen (Orchestrator)' },
+      { modelName: 'Claude Sonnet 5.5 (Medium)' }
+    ]),
+    'Orchestrator (Carbon) → Claude Sonnet 5.5 (Medium) (+1)'
+  );
+  assert.equal(
+    formatTurnModelName([
+      { modelName: 'Model A' },
+      { modelName: 'Model B' },
+      { modelName: 'Model C' },
+      { modelName: 'Model D' }
+    ]),
+    'Model A → Model D (+2)'
+  );
+
+  // Two-model Orchestrator turn (with buffered sub-step fallback on worker + interleaved steps preserving first-seen order)
+  const orchTurns = buildTurnSummaries(
+    [
+      { idx: 0, inTok: 10000, outTok: 1200, cacheWrite: 500, cacheRead: 90000, ctx: 100500, maxCtx: 512000, maxStepIdx: 2, modelName: 'Orchestrator (Carbon)', thinkTok: 400, respTok: 800, ttft: 2.0, stream: 12.0, totDur: 14.0 },
+      { idx: 1, inTok: 2000, outTok: 300, cacheWrite: 0, cacheRead: 18000, ctx: 20000, maxCtx: 512000, maxStepIdx: 3, modelName: 'Gemini 4 Hydrogen (Orchestrator)', thinkTok: 100, respTok: 200, ttft: 4.8, stream: 0.2, totDur: 5.0 },
+      { idx: 2, inTok: 5000, outTok: 800, cacheWrite: 0, cacheRead: 95000, ctx: 100000, maxCtx: 512000, maxStepIdx: 4, modelName: 'Orchestrator (Carbon)', thinkTok: 300, respTok: 500, ttft: 1.0, stream: 8.0, totDur: 9.0 }
+    ],
+    [1],
+    0,
+    256000
+  );
+  assert.equal(orchTurns.length, 1);
+  const t = orchTurns[0];
+  assert.equal(t.model, 'Orchestrator (Carbon) → Gemini 4 Hydrogen');
+  assert.equal(Array.isArray(t.byModel), true);
+  assert.equal(t.byModel.length, 2);
+
+  // Insertion order preserved: Carbon first, Hydrogen second
+  const [m0, m1] = t.byModel;
+  assert.equal(m0.model, 'Orchestrator (Carbon)');
+  assert.equal(m0.steps, 2);
+  assert.equal(m0.inTok, 15000);
+  assert.equal(m0.cacheWrite, 500);
+  assert.equal(m0.cacheRead, 185000);
+  assert.equal(m0.promptTok, 200500);
+  assert.equal(m0.promptStr, fmtTok(200500));
+  assert.equal(m0.outTok, 2000);
+  assert.equal(m0.outStr, fmtTok(2000));
+  assert.equal(m0.thinkTok, 700);
+  assert.equal(m0.respTok, 1300);
+  assert.equal(m0.cacheRate, '92.3%');
+  assert.equal(m0.tps, 100);
+  assert.equal(m0.totDur, 23);
+
+  assert.equal(m1.model, 'Gemini 4 Hydrogen (Orchestrator)');
+  assert.equal(m1.steps, 1);
+  assert.equal(m1.promptTok, 20000);
+  assert.equal(m1.cacheRate, '90.0%');
+  assert.equal(m1.tps, 60, 'buffered 0.2s sub-step falls back to E2E (300 / 5.0 = 60 tok/s)');
+  assert.equal(m1.e2eTps, 60);
+
+  // Sum invariant: byModel sums match turn rollup totals exactly
+  assert.equal(t.byModel.reduce((s, m) => s + m.steps, 0), t.steps);
+  assert.equal(t.byModel.reduce((s, m) => s + m.promptTok, 0), t.promptTok);
+  assert.equal(t.byModel.reduce((s, m) => s + m.outTok, 0), t.outTok);
+
+  // Mixed named + empty modelName falls back to Unknown without dropping tokens
+  const mixedUnknown = buildTurnSummaries(
+    [
+      { idx: 0, inTok: 100, outTok: 50, cacheWrite: 0, cacheRead: 0, ctx: 100, maxCtx: 512000, maxStepIdx: 2, modelName: 'Gemini 4 Neon (High)', thinkTok: 0, respTok: 50, ttft: 0.5, stream: 1.0, totDur: 1.5 },
+      { idx: 1, inTok: 200, outTok: 80, cacheWrite: 0, cacheRead: 0, ctx: 200, maxCtx: 512000, maxStepIdx: 3, modelName: '', thinkTok: 0, respTok: 80, ttft: 0.5, stream: 1.0, totDur: 1.5 }
+    ],
+    [1],
+    0,
+    256000
+  );
+  assert.deepEqual(mixedUnknown[0].byModel.map(m => m.model), ['Gemini 4 Neon (High)', 'Unknown']);
+  assert.equal(mixedUnknown[0].byModel.reduce((s, m) => s + m.outTok, 0), 130);
+});
+
+test('50-telemetry-ui formatTurnBadgeData renders escaped per-model breakdown only for multi-model turns', () => {
+  const src = fs.readFileSync(new URL('../core/runtime/50-telemetry-ui.js', import.meta.url), 'utf8');
+  const start = src.indexOf('function formatTurnBadgeData(t)');
+  const end = src.indexOf('let activeTurnBadgeEl = null;', start);
+  assert.ok(start > 0 && end > start, 'formatTurnBadgeData block must exist');
+  const fnSrc = src.slice(start, end);
+  const ctx = {
+    escapeStatusHtml: (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+  };
+  vm.createContext(ctx);
+  const formatTurnBadgeData = vm.runInContext(`(${fnSrc})`, ctx);
+
+  const single = formatTurnBadgeData({
+    model: 'Gemini 4 Carbon (Medium)',
+    steps: 2,
+    lastCtx: 76563,
+    limitStr: '512k',
+    ctxPct: 15,
+    promptTok: 144202,
+    promptStr: '144k',
+    inTok: 12131,
+    cacheWrite: 0,
+    cacheRead: 132071,
+    outTok: 5183,
+    outStr: '5.2k',
+    thinkTok: 2826,
+    respTok: 2357,
+    cacheRate: '91.6%',
+    tps: 74,
+    e2eTps: 58,
+    streamDur: 69.8,
+    totDur: 89.4
+  });
+  assert.doesNotMatch(single.tooltipHtml, /ag-tmt-models|分模型明细/);
+
+  const multi = formatTurnBadgeData({
+    model: 'Orchestrator (Carbon) → Gemini 4 Hydrogen',
+    steps: 21,
+    lastCtx: 250000,
+    limitStr: '512k',
+    ctxPct: 49,
+    promptTok: 4380040,
+    promptStr: '4.38M',
+    inTok: 2926585,
+    cacheWrite: 0,
+    cacheRead: 1453455,
+    outTok: 27810,
+    outStr: '27.8k',
+    thinkTok: 17505,
+    respTok: 10305,
+    cacheRate: '33.2%',
+    tps: 92,
+    e2eTps: 9.3,
+    streamDur: 302.1,
+    totDur: 2988.3,
+    byModel: [
+      { model: 'Orchestrator (Carbon)', steps: 14, promptTok: 2779289, promptStr: '2.78M', outTok: 22441, outStr: '22.4k', cacheRate: '36.5%', tps: 76, totDur: 2018.8 },
+      { model: 'Gemini 4 Hydrogen <script>x</script>', steps: 7, promptTok: 1600751, promptStr: '1.60M', outTok: 5369, outStr: '5.4k', cacheRate: '27.5%', tps: 140, totDur: 969.5 }
+    ]
+  });
+  assert.match(multi.tooltipHtml, /class="ag-tmt-models"/);
+  assert.match(multi.tooltipHtml, /分模型明细/);
+  assert.match(multi.tooltipHtml, /Orchestrator \(Carbon\)/);
+  assert.match(multi.tooltipHtml, /14 步/);
+  assert.match(multi.tooltipHtml, /In 2\.78M/);
+  assert.match(multi.tooltipHtml, /缓存 36\.5%/);
+  assert.match(multi.tooltipHtml, /Out 22\.4k/);
+  assert.match(multi.tooltipHtml, /76 tok\/s/);
+  assert.match(multi.tooltipHtml, /2018\.8s/);
+  assert.match(multi.tooltipHtml, /7 步/);
+  assert.match(multi.tooltipHtml, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.doesNotMatch(multi.tooltipHtml, /<script>/);
 });

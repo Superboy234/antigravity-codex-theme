@@ -1193,6 +1193,52 @@
       rows.push('<div class="ag-tmt-row"><span class="ag-tmt-lbl">速度与耗时</span><span class="ag-tmt-val">' + spdVal + '</span></div>');
     }
 
+    let modelsHtml = '';
+    if (Array.isArray(t.byModel) && t.byModel.length >= 2) {
+      const mItems = [];
+      for (let i = 0; i < t.byModel.length; i++) {
+        const m = t.byModel[i];
+        if (!m) continue;
+        const mStats = [];
+        const mPrompt = typeof m.promptTok === 'number' ? m.promptTok : (m.inTok || 0) + (m.cacheWrite || 0) + (m.cacheRead || 0);
+        if (mPrompt > 0) {
+          const mPromptStr = m.promptStr || mPrompt.toLocaleString('en-US');
+          mStats.push(
+            '<span class="ag-tmt-nowrap">In ' +
+              escapeStatusHtml(mPromptStr) +
+              (m.cacheRate ? ' <span class="ag-tmt-sub">(缓存 ' + escapeStatusHtml(m.cacheRate) + ')</span>' : '') +
+              '</span>'
+          );
+        }
+        if (m.outTok > 0) {
+          const mOutStr = m.outStr || m.outTok.toLocaleString('en-US');
+          mStats.push('<span class="ag-tmt-nowrap">Out ' + escapeStatusHtml(mOutStr) + '</span>');
+        }
+        if (m.tps > 0) {
+          mStats.push('<span class="ag-tmt-nowrap">' + escapeStatusHtml(String(m.tps)) + ' tok/s</span>');
+        }
+        if (m.totDur > 0) {
+          mStats.push('<span class="ag-tmt-nowrap">' + escapeStatusHtml(String(m.totDur)) + 's</span>');
+        }
+        mItems.push(
+          '<div class="ag-tmt-m-item">' +
+            '<div class="ag-tmt-m-head">' +
+              '<span class="ag-tmt-m-name">' + escapeStatusHtml(m.model || 'Unknown') + '</span>' +
+              '<span class="ag-tmt-m-steps">' + escapeStatusHtml(String(m.steps || 1)) + ' 步</span>' +
+            '</div>' +
+            (mStats.length > 0 ? '<div class="ag-tmt-m-stats">' + mStats.join(' · ') + '</div>' : '') +
+          '</div>'
+        );
+      }
+      if (mItems.length >= 2) {
+        modelsHtml =
+          '<div class="ag-tmt-models">' +
+            '<div class="ag-tmt-sec-lbl">分模型明细</div>' +
+            mItems.join('') +
+          '</div>';
+      }
+    }
+
     const hdrHtml = t.model
       ? '<div class="ag-tmt-hdr"><span class="ag-tmt-model">' +
         escapeStatusHtml(t.model) +
@@ -1200,7 +1246,10 @@
         escapeStatusHtml(String(t.steps || 1)) +
         ' 步</span></div>'
       : '';
-    const tooltipHtml = hdrHtml || rows.length > 0 ? hdrHtml + '<div class="ag-tmt-grid">' + rows.join('') + '</div>' : '';
+    const tooltipHtml =
+      hdrHtml || rows.length > 0 || modelsHtml
+        ? hdrHtml + '<div class="ag-tmt-grid">' + rows.join('') + '</div>' + modelsHtml
+        : '';
     return { html, tooltipHtml };
   }
 

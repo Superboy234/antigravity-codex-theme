@@ -71,9 +71,9 @@ class Element {
   removeEventListener(type, fn) { this.listeners = this.listeners.filter(l => l.type !== type || l.fn !== fn); }
   click() { this.dispatch('click'); }
   dispatchEvent(event) { this.dispatch(event.type); }
-  dispatch(type) {
+  dispatch(type, extra = null) {
     let stopped = false;
-    const ev = { target: this, type, preventDefault() {}, stopPropagation() { stopped = true; } };
+    const ev = Object.assign({ target: this, type, preventDefault() {}, stopPropagation() { stopped = true; } }, extra || {});
     const ancestors = [];
     for (let el = this; el; el = el.parentNode) ancestors.push(el);
     for (const capture of [true, false]) {
@@ -685,5 +685,102 @@ test('degraded scanStats.failedDbs renders explicit notices and caches Fiber sto
   h.document.dispatch('ag-quota-updated');
   h.document.dispatch('ag-quota-updated');
   assert.equal(fiberLookups, lookupsBefore, 'Cached Fiber store must avoid repeated DOM tree walks');
+  h.cleanup();
+});
+
+test('log search preserves Chinese IME composition, defers background re-renders, and updates log slots in place', async () => {
+  const h = harness({ zh: true });
+  h.state.trajectorySummaries.summaries[chatId].title = '社交媒体回复+贴文';
+  h.state.trajectorySummaries.summaries[chatId].summary = '社交媒体回复+贴文';
+  const flushSearchTimers = () => {
+    for (const [id, t] of [...h.timers.entries()]) {
+      if (t.ms === 160) {
+        h.timers.delete(id);
+        t.fn();
+      }
+    }
+  };
+  h.load('68-usage-analytics.js');
+  h.run('mountUsageAnalytics()');
+  h.sandbox.__ag_open_usage_analytics();
+  const pane = h.document.getElementById('ag-analytics-pane');
+  h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, result());
+  await flush();
+
+  const initialReqCount = h.requests.length;
+  const initialHtml = pane.innerHTML;
+  assert.match(initialHtml, /data-ua-slot="log-filter-seg"/);
+  assert.match(initialHtml, /data-ua-slot="log-summary"/);
+  assert.match(initialHtml, /data-ua-slot="log-card"/);
+
+  // Attach persistent mock input + 3 log slots so we verify in-place updates without destroying <input>
+  const input = new Element('input');
+  input.setAttribute('data-ua-control', 'log-search');
+  input.value = '';
+  const segSlot = new Element('div');
+  segSlot.setAttribute('data-ua-slot', 'log-filter-seg');
+  const sumSlot = new Element('span');
+  sumSlot.setAttribute('data-ua-slot', 'log-summary');
+  const cardSlot = new Element('div');
+  cardSlot.setAttribute('data-ua-slot', 'log-card');
+  pane.append(input, segSlot, sumSlot, cardSlot);
+
+  // 1. Mid-composition pinyin must NOT schedule debounce or query daemon
+  input.dispatch('compositionstart');
+  input.value = 'she';
+  input.dispatch('input', { isComposing: true });
+  input.value = "she'jiao";
+  input.dispatch('input', { isComposing: true });
+  flushSearchTimers();
+  assert.equal(h.requests.length, initialReqCount, 'must not trigger search request while IME is composing');
+
+  // 2. Background quota event while composing is deferred (pane.innerHTML untouched)
+  const sentinelHtml = pane.innerHTML = 'SENTINEL_DURING_IME';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, sentinelHtml, 'must defer full re-render while IME is composing');
+
+  // 3. Cancelling IME (value unchanged) sends no search request and flushes deferred full render
+  input.value = '';
+  input.dispatch('compositionend');
+  flushSearchTimers();
+  assert.equal(h.requests.length, initialReqCount, 'cancelled IME must not trigger extra request');
+  assert.notEqual(pane.innerHTML, sentinelHtml, 'deferred full render must flush when IME cancels');
+
+  // 4. Committing Chinese text updates only the 3 log slots in place (without overwriting pane.innerHTML)
+  const beforeSearchHtml = pane.innerHTML = 'KEEP_ROOT_DOM_INTACT';
+  input.dispatch('compositionstart');
+  input.value = '社交媒体';
+  input.dispatch('input', { isComposing: true });
+  input.dispatch('compositionend');
+  flushSearchTimers();
+  assert.equal(h.requests.length, initialReqCount + 1, 'compositionend with committed Chinese text must trigger 1 search');
+  assert.equal(h.requests.at(-1).logSearch, '社交媒体');
+  assert.deepEqual(h.requests.at(-1).logChatIds, [chatId], 'Chinese title search must match Redux chat summary');
+
+  const updatedRes = result();
+  updatedRes.logs = {
+    items: [],
+    totalMatched: 0,
+    totalAll: 7,
+    errorCount: 1,
+    slowCount: 2,
+    page: 1,
+    pageSize: 20,
+    totalPages: 1
+  };
+  h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, updatedRes);
+  await flush();
+  assert.equal(pane.innerHTML, beforeSearchHtml, 'logsOnly search refresh must not replace root.innerHTML');
+  assert.match(sumSlot.innerHTML, /共 0 条/);
+  assert.match(segSlot.innerHTML, /仅异常 1/);
+  assert.match(cardSlot.innerHTML, /没有匹配的请求记录/);
+
+  // 5. focusout safety clears stuck composition flag and flushes deferred render
+  input.dispatch('compositionstart');
+  const stuckHtml = pane.innerHTML = 'SENTINEL_STUCK_IME';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, stuckHtml);
+  input.dispatch('focusout');
+  assert.notEqual(pane.innerHTML, stuckHtml, 'focusout must clear stuck IME flag and flush deferred render');
   h.cleanup();
 });

@@ -1856,7 +1856,7 @@
         const mods = cfg.modules || {};
         const metricsOn = mods.metrics !== false;
         const quotaOn = mods.quota !== false;
-        const analyticsOn = Boolean(mods.usageAnalytics);
+        const analyticsOn = mods.usageAnalytics !== false;
         const curQuotaStyle = ['segments', 'bar', 'rings', 'gauge', 'dots', 'compact'].includes(cfg.quotaStyle)
           ? cfg.quotaStyle
           : 'segments';

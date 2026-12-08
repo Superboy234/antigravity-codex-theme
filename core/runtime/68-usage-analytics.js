@@ -100,6 +100,7 @@
     };
     let result = null, ticket = 0, destroyed = false, loading = false;
     let expandedLog = '', searchTimer = null;
+    let composingSearch = false, pendingRender = false, pendingFullRender = false;
     let cachedStore = null;
 
     function currentStore() {
@@ -141,7 +142,7 @@
       if (key === 'Unknown') return t('Unknown', '未知');
       if (groupKey === 'project') return projectLabel(key, store);
       if (groupKey === 'effort') return effortLabel(key);
-      if (groupKey === 'source') return key === 'subagent' ? t('Subagent', '子代理') : t('Main chat', '主对话');
+      if (groupKey === 'source') return key === 'subagent' ? t('Subagent', '子智能体') : t('Main chat', '主对话');
       const tokMap = {
         cacheRead: t('Cache read', '缓存读取'),
         cacheWrite: t('Cache write', '缓存写入'),
@@ -237,7 +238,7 @@
         pillSelect('filter-model', t('Model', '模型'), opts.models || [], state.filters.model) +
         pillSelect('filter-project', t('Project', '项目'), opts.projects || [], state.filters.project, (id) => projectLabel(id, store)) +
         pillSelect('filter-effort', t('Effort', '强度'), opts.efforts || [], state.filters.effort, effortLabel) +
-        pillSelect('filter-source', t('Source', '来源'), ['main', 'subagent'], state.filters.source, (k) => k === 'subagent' ? t('Subagent', '子代理') : t('Main', '主对话')) +
+        pillSelect('filter-source', t('Source', '来源'), ['main', 'subagent'], state.filters.source, (k) => k === 'subagent' ? t('Subagent', '子智能体') : t('Main', '主对话')) +
         (hasAnyFilter ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="clear-filters">' + t('Reset ×', '重置 ×') + '</button>' : '') +
         '<div class="ag-ua-filter-r">' +
         (updated ? '<span class="ag-ua-updated">' + t('Updated ', '更新于 ') + esc(updated) + '</span>' : '') +
@@ -675,7 +676,7 @@
               : esc(usageAnalyticsShare(ctxPct))) + '</div>' +
             '<div class="ag-ua-ld-sub">' + esc(intFmt(item.ctx)) + ' / ' + esc(intFmt(item.maxCtx)) + '</div></div>' +
           '<div><div class="ag-ua-ld-k">' + t('Origin & step', '归属与步骤') + '</div>' +
-            '<div class="ag-ua-ld-v">' + (item.isSubagent ? t('Subagent call', '子代理调用') : t('Main chat call', '主对话调用')) + ' · #' + esc(item.step) + '</div>' +
+            '<div class="ag-ua-ld-v">' + (item.isSubagent ? t('Subagent call', '子智能体调用') : t('Main chat call', '主对话调用')) + ' · #' + esc(item.step) + '</div>' +
             '<div class="ag-ua-ld-sub ag-ua-ellipsis" title="' + esc(chatTitle) + '">' + esc(chatTitle) + '</div></div>' +
         '</div>' +
         '<div class="ag-ua-detail-foot"><span>' + t('Project: ', '项目：') + esc(wsLabel) + ' · ' + t('Effort: ', '推理强度：') + esc(effortLabel(item.effort)) + '</span>' +
@@ -693,13 +694,10 @@
       return [1, '…', cur - 1, cur, cur + 1, '…', total];
     }
 
-    function logsSection(store) {
+    function buildLogsParts(store) {
       const logs = result?.logs || { items: [], totalMatched: 0, totalAll: 0, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1 };
       const startIdx = logs.totalMatched > 0 ? (logs.page - 1) * logs.pageSize + 1 : 0;
       const endIdx = Math.min(logs.totalMatched, logs.page * logs.pageSize);
-      const placeholder = state.host
-        ? t('Filter by chat ID, model, project or error code…', '筛选对话 ID、模型、项目或错误码…')
-        : t('Filter by chat, model, project or error…', '筛选对话、模型、项目或报错…');
       const rows = logs.items.map((item) => {
         const info = state.host
           ? { title: t('Chat ', '对话 ') + item.chatId.slice(0, 8), workspace: '' }
@@ -715,7 +713,7 @@
           '<button type="button" class="ag-ua-log-row" data-ua-action="expand-log" data-ua-value="' + esc(item.id) + '" aria-expanded="' + open + '">' +
             '<span style="color:var(--ag-ua-muted);font-size:11.5px">' + esc(formatLogDateTime(item.ms)) + '</span>' +
             '<span style="display:flex;align-items:center;gap:5px;min-width:0"><span class="ag-ua-ellipsis" style="font-weight:500" title="' + esc(item.fullModel || item.model) + '">' + esc(item.model) + '</span>' +
-              (item.isSubagent ? '<span class="ag-ua-tag-sub">' + t('Sub', '子代理') + '</span>' : '') + '</span>' +
+              (item.isSubagent ? '<span class="ag-ua-tag-sub">' + t('Sub', '子智能体') + '</span>' : '') + '</span>' +
             '<span class="ag-ua-ellipsis" style="color:var(--ag-ua-muted);font-size:11.5px" title="' + esc(projChat) + '">' + esc(projChat) + '</span>' +
             '<span class="r" style="color:var(--ag-ua-fg2)">' + esc(intFmt(item.inTok)) + '</span>' +
             '<span class="r" style="font-weight:550">' + (isErr ? '—' : esc(intFmt(item.outTok))) + '</span>' +
@@ -741,27 +739,39 @@
         ? '<label class="ag-ua-pg-jump"><span>' + t('Go to', '跳至') + '</span><input type="number" min="1" max="' + logs.totalPages + '" data-ua-control="log-jump" aria-label="' + t('Jump to page', '跳转页码') + '" placeholder="' + logs.page + '"><span>' + t('', '页') + '</span></label>'
         : '';
 
-      return '<section><div class="ag-ua-log-hd"><div class="ag-ua-log-hd-l"><h4>' + t('Request logs', '详细记录') + '</h4>' +
-        '<input type="search" class="ag-ua-log-search" data-ua-control="log-search" value="' + esc(state.logSearch) + '" placeholder="' + esc(placeholder) + '" aria-label="' + esc(placeholder) + '">' +
-        '<div class="ag-ua-seg">' +
-          '<button type="button" data-ua-action="log-filter" data-ua-value="all" aria-pressed="' + (state.logFilter === 'all') + '">' + t('All', '全部') + '</button>' +
-          '<button type="button" data-ua-action="log-filter" data-ua-value="error" aria-pressed="' + (state.logFilter === 'error') + '">' + t('Errors ', '仅异常 ') + intFmt(logs.errorCount) + '</button>' +
-          '<button type="button" data-ua-action="log-filter" data-ua-value="slow" aria-pressed="' + (state.logFilter === 'slow') + '">' + t('Slow', '慢请求') + (logs.slowCount ? ' ' + intFmt(logs.slowCount) : '') + '</button>' +
-        '</div>' +
-        (state.selectedDay ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="day" data-ua-value="' + esc(state.selectedDay) + '">' + esc(prettyDay(state.selectedDay)) + t(' ×', ' ×') + '</button>' : '') +
-        (state.logChatId ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="filter-chat" data-ua-value="' + esc(state.logChatId) + '">' + t('Single chat ×', '单对话筛选 ×') + '</button>' : '') +
-        '</div><span class="ag-ua-num" style="font-size:12px;color:var(--ag-ua-muted)">' +
-        (logs.totalMatched ? t('Showing ', '显示 ') + startIdx + '–' + endIdx + t(' of ', ' 条，共 ') + intFmt(logs.totalMatched) + t(' requests', ' 条') : t('0 requests', '共 0 条')) +
-        '</span></div>' +
-        '<div class="ag-ua-log-hint">' + t('Click any row to inspect latency split, thinking/reply output and raw errors', '点击任意行可查看单次请求的延迟拆分、思考/回复输出与原始报错') + '</div>' +
-        '<div class="ag-ua-card ag-ua-log-card"><div class="ag-ua-log-cols">' +
+      const filterSeg =
+        '<button type="button" data-ua-action="log-filter" data-ua-value="all" aria-pressed="' + (state.logFilter === 'all') + '">' + t('All', '全部') + '</button>' +
+        '<button type="button" data-ua-action="log-filter" data-ua-value="error" aria-pressed="' + (state.logFilter === 'error') + '">' + t('Errors ', '仅异常 ') + intFmt(logs.errorCount) + '</button>' +
+        '<button type="button" data-ua-action="log-filter" data-ua-value="slow" aria-pressed="' + (state.logFilter === 'slow') + '">' + t('Slow', '慢请求') + (logs.slowCount ? ' ' + intFmt(logs.slowCount) : '') + '</button>';
+      const summary = logs.totalMatched
+        ? t('Showing ', '显示 ') + startIdx + '–' + endIdx + t(' of ', ' 条，共 ') + intFmt(logs.totalMatched) + t(' requests', ' 条')
+        : t('0 requests', '共 0 条');
+      const card =
+        '<div class="ag-ua-log-cols">' +
           '<span>' + t('Time ↓', '时间 ↓') + '</span><span>' + t('Model', '模型') + '</span><span>' + t('Project / Chat', '项目 / 对话') + '</span>' +
           '<span class="r">' + t('Input', '输入 TOKEN') + '</span><span class="r">' + t('Output', '输出 TOKEN') + '</span><span class="r">' + t('Cache', '缓存 TOKEN') + '</span>' +
           '<span class="r">' + t('Hit %', '命中率') + '</span><span class="r">' + t('Latency', '耗时 / 状态') + '</span>' +
         '</div>' +
         (rows || '<div class="ag-ua-empty">' + t('No matching requests.', '没有匹配的请求记录。') + '</div>') +
         '<div class="ag-ua-log-pager ag-ua-num"><span>' + t('Page ', '第 ') + logs.page + ' / ' + logs.totalPages + t('', ' 页') + '</span>' +
-          '<div class="ag-ua-pager-ctrl">' + pageButtons + sizeSelect + jumpBox + '</div></div></div></section>';
+          '<div class="ag-ua-pager-ctrl">' + pageButtons + sizeSelect + jumpBox + '</div></div>';
+
+      return { filterSeg, summary, card };
+    }
+
+    function logsSection(store) {
+      const placeholder = state.host
+        ? t('Filter by chat ID, model, project or error code…', '筛选对话 ID、模型、项目或错误码…')
+        : t('Filter by chat, model, project or error…', '筛选对话、模型、项目或报错…');
+      const parts = buildLogsParts(store);
+      return '<section><div class="ag-ua-log-hd"><div class="ag-ua-log-hd-l"><h4>' + t('Request logs', '详细记录') + '</h4>' +
+        '<input type="search" class="ag-ua-log-search" data-ua-control="log-search" value="' + esc(state.logSearch) + '" placeholder="' + esc(placeholder) + '" aria-label="' + esc(placeholder) + '">' +
+        '<div class="ag-ua-seg" data-ua-slot="log-filter-seg">' + parts.filterSeg + '</div>' +
+        (state.selectedDay ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="day" data-ua-value="' + esc(state.selectedDay) + '">' + esc(prettyDay(state.selectedDay)) + t(' ×', ' ×') + '</button>' : '') +
+        (state.logChatId ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="filter-chat" data-ua-value="' + esc(state.logChatId) + '">' + t('Single chat ×', '单对话筛选 ×') + '</button>' : '') +
+        '</div><span class="ag-ua-num" data-ua-slot="log-summary" style="font-size:12px;color:var(--ag-ua-muted)">' + parts.summary + '</span></div>' +
+        '<div class="ag-ua-log-hint">' + t('Click any row to inspect latency split, thinking/reply output and raw errors', '点击任意行可查看单次请求的延迟拆分、思考/回复输出与原始报错') + '</div>' +
+        '<div class="ag-ua-card ag-ua-log-card" data-ua-slot="log-card">' + parts.card + '</div></section>';
     }
 
     function notice() {
@@ -896,13 +906,34 @@
       hideTooltip();
     }
 
-    function render() {
+    function render({ logsOnly = false } = {}) {
       if (destroyed) return;
+      if (composingSearch) {
+        pendingRender = true;
+        if (!logsOnly) pendingFullRender = true;
+        return;
+      }
+      const needFull = !logsOnly || pendingFullRender;
+      pendingRender = false;
+      pendingFullRender = false;
       hideTooltip();
       const store = currentStore();
+      const bodyNotice = notice();
+      if (!needFull && !bodyNotice) {
+        const segSlot = root.querySelector?.('[data-ua-slot="log-filter-seg"]');
+        const sumSlot = root.querySelector?.('[data-ua-slot="log-summary"]');
+        const cardSlot = root.querySelector?.('[data-ua-slot="log-card"]');
+        if (segSlot && sumSlot && cardSlot) {
+          const parts = buildLogsParts(store);
+          segSlot.innerHTML = parts.filterSeg;
+          sumSlot.innerHTML = parts.summary;
+          cardSlot.innerHTML = parts.card;
+          return;
+        }
+      }
       const searchActive = document.activeElement?.getAttribute?.('data-ua-control') === 'log-search';
       const selStart = searchActive ? document.activeElement.selectionStart : null;
-      const bodyNotice = notice();
+      const selEnd = searchActive ? document.activeElement.selectionEnd : selStart;
       const quota = state.host ? '' : quotaStrip();
       const mainBody = bodyNotice
         ? quota + bodyNotice
@@ -925,7 +956,7 @@
         if (input && typeof input.focus === 'function') {
           input.focus();
           if (typeof selStart === 'number' && typeof input.setSelectionRange === 'function') {
-            input.setSelectionRange(selStart, selStart);
+            input.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
           }
         }
       }
@@ -948,11 +979,12 @@
       return out;
     }
 
-    async function refresh(reuseRemote = false) {
+    async function refresh(reuseRemote = false, { logsOnly = false } = {}) {
       if (destroyed) return;
       const current = ++ticket;
+      const hadResult = Boolean(result);
       loading = true;
-      if (!result) render();
+      if (!hadResult) render();
       try {
         const payload = {
           host: state.host,
@@ -972,7 +1004,10 @@
       } catch {
         if (current === ticket) result = null;
       } finally {
-        if (current === ticket && !destroyed) { loading = false; render(); }
+        if (current === ticket && !destroyed) {
+          loading = false;
+          render({ logsOnly: Boolean(logsOnly && hadResult) });
+        }
       }
     }
 
@@ -1118,15 +1153,60 @@
       }
     }
 
-    function onInput(event) {
-      if (event.target.getAttribute?.('data-ua-control') !== 'log-search') return;
-      state.logSearch = event.target.value || '';
+    function scheduleLogSearch(rawValue) {
+      const next = String(rawValue || '');
+      state.logSearch = next;
       state.logPage = 1;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { searchTimer = null; refresh(true); }, 160);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        refresh(true, { logsOnly: true });
+      }, 160);
+    }
+
+    function onCompositionStart(event) {
+      if (event.target?.getAttribute?.('data-ua-control') !== 'log-search') return;
+      composingSearch = true;
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+
+    function onCompositionEnd(event) {
+      if (event.target?.getAttribute?.('data-ua-control') !== 'log-search') return;
+      composingSearch = false;
+      const next = String(event.target.value || '');
+      if (next !== state.logSearch) {
+        scheduleLogSearch(next);
+      } else if (pendingRender) {
+        render({ logsOnly: !pendingFullRender });
+      }
+    }
+
+    function onInput(event) {
+      if (event.target.getAttribute?.('data-ua-control') !== 'log-search') return;
+      if (composingSearch || event.isComposing) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        return;
+      }
+      scheduleLogSearch(event.target.value);
+    }
+
+    function onFocusOut(event) {
+      if (composingSearch && event.target?.getAttribute?.('data-ua-control') === 'log-search') {
+        composingSearch = false;
+        const next = String(event.target.value || '');
+        if (next !== state.logSearch) {
+          scheduleLogSearch(next);
+        } else if (pendingRender) {
+          render({ logsOnly: !pendingFullRender });
+        }
+      }
+      leaveTooltip(event);
     }
 
     function onKey(event) {
+      if (event.isComposing || composingSearch) return;
       if (event.key === 'Escape' && tooltip) { hideTooltip(); event.stopPropagation(); return; }
       if (event.key === 'Enter' && event.target.getAttribute?.('data-ua-control') === 'log-jump') {
         event.preventDefault();
@@ -1145,12 +1225,14 @@
       click: onClick,
       change: onChange,
       input: onInput,
+      compositionstart: onCompositionStart,
+      compositionend: onCompositionEnd,
       keydown: onKey,
       pointerover: showTooltip,
       pointermove: moveTooltip,
       focusin: showTooltip,
       pointerout: leaveTooltip,
-      focusout: leaveTooltip,
+      focusout: onFocusOut,
       scroll: hideTooltip
     };
     for (const [name, fn] of Object.entries(handlers)) root.addEventListener(name, fn);
@@ -1162,6 +1244,9 @@
         destroyed = true;
         ticket++;
         cachedStore = null;
+        composingSearch = false;
+        pendingRender = false;
+        pendingFullRender = false;
         clearTimeout(searchTimer);
         searchTimer = null;
         hideTooltip();

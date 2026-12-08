@@ -318,13 +318,14 @@ async function runInstall() {
     currentCfg.modules.activityView = false;
   }
   if (
-    typeof currentCfg.modules.usageAnalytics !== 'boolean' ||
     !fs.existsSync(path.join(targetCore, 'runtime', '68-usage-analytics.js')) ||
     !fs.existsSync(path.join(targetCore, 'styles', '42-usage-analytics.css')) ||
     !fs.existsSync(path.join(targetCore, 'daemon', 'usage-analytics.mjs')) ||
     !fs.existsSync(path.join(targetCore, 'daemon', 'protobuf.mjs'))
   ) {
     currentCfg.modules.usageAnalytics = false;
+  } else if (typeof currentCfg.modules.usageAnalytics !== 'boolean') {
+    currentCfg.modules.usageAnalytics = true;
   }
   if (
     !fs.existsSync(path.join(targetCore, 'runtime', '70-prompt-suggestions.js')) ||

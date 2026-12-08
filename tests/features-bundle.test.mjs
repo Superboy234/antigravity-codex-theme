@@ -27,7 +27,7 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     fixes: true,
     suggest: false,
     activity: false,
-    analytics: false
+    analytics: true
   });
 
   const onlyI18n = parseFeatureSelection({ onlyArg: 'i18n,metrics' });
@@ -71,7 +71,7 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     fixes: false,
     suggest: false,
     activity: false,
-    analytics: false
+    analytics: true
   });
 
   assert.throws(() => parseFeatureSelection({ onlyArg: 'nonexistent' }), /Unknown feature/);

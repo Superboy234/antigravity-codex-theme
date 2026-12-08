@@ -387,23 +387,23 @@ test('more than eight series merge the remaining keys into Other and cap the ran
   assert.equal(topChats.at(-1).id, id(2));
 });
 
-test('usageAnalytics is opt-in for legacy configs, accepts only boolean settings and changes the bundle version', t => {
+test('usageAnalytics is enabled by default, accepts only boolean settings and changes the bundle version', t => {
   const dir = tempDir(t);
-  assert.equal(JSON.parse(fs.readFileSync(new URL('../user/config.json', import.meta.url))).modules.usageAnalytics, false);
+  assert.equal(JSON.parse(fs.readFileSync(new URL('../user/config.json', import.meta.url))).modules.usageAnalytics, true);
   const ctrl = createBundleController({ userDir: dir, hasSqlite: false });
   ctrl.rebuildBundleIfNeeded(true);
   const initial = ctrl.getState();
-  assert.equal(initial.activeConfig.modules.usageAnalytics, false);
+  assert.equal(initial.activeConfig.modules.usageAnalytics, true);
   const base = { modules: { theme: true, usageAnalytics: false } };
   assert.deepEqual(sanitizeConfigPatch(base, { modules: { usageAnalytics: 'true' } }), base);
   assert.deepEqual(sanitizeConfigPatch(base, { modules: { usageAnalytics: true } }).modules,
     { theme: true, usageAnalytics: true });
-  assert.equal(ctrl.updateUserConfig({ modules: { usageAnalytics: true } }).ok, true);
-  const enabled = ctrl.getState();
-  assert.equal(enabled.activeConfig.modules.usageAnalytics, true);
-  assert.notEqual(enabled.cachedPatchVersion, initial.cachedPatchVersion);
   assert.equal(ctrl.updateUserConfig({ modules: { usageAnalytics: false } }).ok, true);
-  assert.equal(ctrl.getState().activeConfig.modules.usageAnalytics, false);
+  const disabled = ctrl.getState();
+  assert.equal(disabled.activeConfig.modules.usageAnalytics, false);
+  assert.notEqual(disabled.cachedPatchVersion, initial.cachedPatchVersion);
+  assert.equal(ctrl.updateUserConfig({ modules: { usageAnalytics: true } }).ok, true);
+  assert.equal(ctrl.getState().activeConfig.modules.usageAnalytics, true);
 });
 
 test('analytics CDP binding replies to disabled requests immediately and forwards enabled queries to the host endpoint', async t => {

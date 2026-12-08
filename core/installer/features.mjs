@@ -134,8 +134,7 @@ export const FEATURE_GROUPS = Object.freeze({
   },
   analytics: {
     id: 'analytics',
-    label: '用量与分析（本机和 SSH 主机的用量历史，默认关闭）',
-    defaultEnabled: false,
+    label: '用量与分析（本机和 SSH 主机的用量历史）',
     configKeys: ['usageAnalytics'],
     sparsePaths: [
       '/core/styles/35-quota.css',
@@ -226,7 +225,7 @@ export function parseFeatureSelection({ onlyArg = null, withoutArg = null } = {}
 }
 
 export function getSparseCheckoutPaths(
-  selected = { theme: true, i18n: true, metrics: true, fixes: true, suggest: false, activity: false, analytics: false }
+  selected = { theme: true, i18n: true, metrics: true, fixes: true, suggest: false, activity: false, analytics: true }
 ) {
   const out = [...BASE_SPARSE_PATHS];
   for (const [id, meta] of Object.entries(FEATURE_GROUPS)) {

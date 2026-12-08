@@ -373,7 +373,8 @@ export function formatTurnModelName(gens) {
   if (/^Orchestrator\b/i.test(first)) {
     last = last.replace(/\s*\(Orchestrator\)\s*$/i, '').trim();
   }
-  return last && last !== first ? `${first} → ${last}` : first;
+  const extra = models.length > 2 ? ` (+${models.length - 2})` : '';
+  return last && last !== first ? `${first} → ${last}${extra}` : `${first}${extra}`;
 }
 
 export function buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim) {
@@ -431,6 +432,7 @@ export function buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim) 
     let validStreamOutSum = 0;
     let validStreamDurSum = 0;
     let nativeMaxCtx = 0;
+    const modelBuckets = new Map();
 
     for (let j = 0; j < gens.length; j++) {
       const g = gens[j];
@@ -442,11 +444,75 @@ export function buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim) 
       respTokSum += g.respTok;
       streamSum += g.stream;
       totDurSum += g.totDur;
-      if (g.stream >= MIN_STREAM_DUR_SEC && g.outTok > 0 && g.outTok / g.stream <= MAX_SANITY_STREAM_TPS) {
+      const isValidStream = g.stream >= MIN_STREAM_DUR_SEC && g.outTok > 0 && g.outTok / g.stream <= MAX_SANITY_STREAM_TPS;
+      if (isValidStream) {
         validStreamOutSum += g.outTok;
         validStreamDurSum += g.stream;
       }
       if (g.maxCtx > 0) nativeMaxCtx = g.maxCtx;
+
+      const mKey = String(g.modelName || '').trim() || 'Unknown';
+      let mb = modelBuckets.get(mKey);
+      if (!mb) {
+        mb = {
+          model: mKey,
+          steps: 0,
+          inTok: 0,
+          cacheWrite: 0,
+          cacheRead: 0,
+          outTok: 0,
+          thinkTok: 0,
+          respTok: 0,
+          stream: 0,
+          totDur: 0,
+          validStreamOut: 0,
+          validStreamDur: 0
+        };
+        modelBuckets.set(mKey, mb);
+      }
+      mb.steps += 1;
+      mb.inTok += g.inTok;
+      mb.cacheWrite += g.cacheWrite;
+      mb.cacheRead += g.cacheRead;
+      mb.outTok += g.outTok;
+      mb.thinkTok += g.thinkTok;
+      mb.respTok += g.respTok;
+      mb.stream += g.stream;
+      mb.totDur += g.totDur;
+      if (isValidStream) {
+        mb.validStreamOut += g.outTok;
+        mb.validStreamDur += g.stream;
+      }
+    }
+
+    let byModel = null;
+    if (modelBuckets.size >= 2) {
+      byModel = [];
+      for (const mb of modelBuckets.values()) {
+        const mPromptTok = mb.inTok + mb.cacheWrite + mb.cacheRead;
+        const mStreamTps = mb.validStreamDur >= MIN_STREAM_DUR_SEC ? mb.validStreamOut / mb.validStreamDur : 0;
+        const mE2eTps = mb.totDur > 0 ? mb.outTok / mb.totDur : 0;
+        const mTps = Math.round(mStreamTps > 0 && mStreamTps <= MAX_SANITY_STREAM_TPS ? mStreamTps : mE2eTps);
+        const mCacheRate = mPromptTok > 0 ? ((mb.cacheRead / mPromptTok) * 100).toFixed(1) + '%' : '0.0%';
+        byModel.push({
+          model: mb.model,
+          steps: mb.steps,
+          inTok: mb.inTok,
+          cacheWrite: mb.cacheWrite,
+          cacheRead: mb.cacheRead,
+          promptTok: mPromptTok,
+          promptStr: fmtTok(mPromptTok),
+          outTok: mb.outTok,
+          outStr: fmtTok(mb.outTok),
+          thinkTok: mb.thinkTok,
+          respTok: mb.respTok,
+          cacheRate: mCacheRate,
+          streamDur: Number(mb.stream.toFixed(1)),
+          totDur: Number(mb.totDur.toFixed(1)),
+          tps: mTps,
+          e2eTps: Number(mE2eTps.toFixed(1))
+        });
+      }
     }
 
     const firstG = gens[0];
@@ -510,7 +576,8 @@ export function buildTurnSummaries(valid, userStepIdxs, manualLim, fallbackLim) 
       cacheRate,
       badgeText,
       badgeHtml,
-      badgeTitle
+      badgeTitle,
+      ...(byModel ? { byModel } : {})
     });
   }
 

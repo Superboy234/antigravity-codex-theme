@@ -21,7 +21,7 @@
     "quota": true,
     "quotaSidebar": true,
     "activityView": false,
-    "usageAnalytics": false,
+    "usageAnalytics": true,
     "sshRemote": false,
     "promptSuggestions": false,
     "deadlockHealer": true,

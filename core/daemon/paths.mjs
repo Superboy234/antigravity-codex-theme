@@ -15,7 +15,7 @@ export const CORE_DIR = path.join(ROOT_DIR, 'core');
 export const STYLES_DIR = path.join(CORE_DIR, 'styles');
 export const RUNTIME_DIR = path.join(CORE_DIR, 'runtime');
 export const USER_DIR = path.join(ROOT_DIR, 'user');
-export const BASE_VERSION = '1.5.5';
+export const BASE_VERSION = '1.5.6';
 export const DAEMON_BOOT_ID = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
 
 export function parseDaemonCliArgs(argv = process.argv.slice(2)) {
@@ -310,7 +310,7 @@ export function createBundleController({
       quota: true,
       quotaSidebar: true,
       activityView: false,
-      usageAnalytics: false,
+      usageAnalytics: true,
       sshRemote: false,
       promptSuggestions: false,
       deadlockHealer: true,
@@ -388,7 +388,7 @@ export function createBundleController({
         quota: true,
         quotaSidebar: true,
         activityView: false,
-        usageAnalytics: false,
+        usageAnalytics: true,
         sshRemote: false,
         promptSuggestions: false,
         deadlockHealer: true,
