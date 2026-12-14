@@ -76,9 +76,7 @@ const metricsReader = sqliteMetricsMod
 const promptSuggester = promptSuggestMod
   ? promptSuggestMod.createPromptSuggestionEngine({
       getConfig: () => bundleCtrl.getState().activeConfig,
-      getConversationsDirs: () => [...new Set(
-        bundleCtrl.getState().activeConfig.endpoints.map((ep) => ep.conversationsDir).filter(Boolean)
-      )],
+      getConversationsDirs: () => [path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations')],
       getDatabaseSync: () => DatabaseSync,
       runOnce: cliOpts.runOnce
     })

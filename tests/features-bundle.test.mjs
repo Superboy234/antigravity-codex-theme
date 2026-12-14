@@ -92,6 +92,13 @@ test('getSparseCheckoutPaths and getExcludedCoreRelPaths partition modules accur
   assert.ok(excluded.includes('styles/10-light-codex.css'));
   assert.ok(excluded.includes('runtime/50-telemetry-ui.js'));
   assert.ok(!excluded.includes('i18n.json'));
+
+  const onlySuggest = parseFeatureSelection({ onlyArg: 'suggest' });
+  const suggestSparse = getSparseCheckoutPaths(onlySuggest.selected);
+  const suggestExcluded = getExcludedCoreRelPaths(onlySuggest.selected);
+  assert.ok(suggestSparse.includes('/core/daemon/prompt-suggest.mjs'));
+  assert.ok(suggestSparse.includes('/core/daemon/protobuf.mjs'));
+  assert.ok(!suggestExcluded.includes('daemon/protobuf.mjs'));
 });
 
 test('analytics-only installs keep their SQLite parser and quota UI while other profiles omit analytics', () => {

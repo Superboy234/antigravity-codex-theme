@@ -1,12 +1,12 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.5.11",
+  "version": "1.5.12",
   "minNodeVersion": "22.13.0",
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
     "daemon.mjs": {
-      "sha256": "4f0a8bbee879e578ea10f08ded3b22dab9d8da11f748686f59993491a8fbf322",
-      "bytes": 6259
+      "sha256": "e2064bfd5b6cc6639c80829f3b1710c5db404e36eaf081aee95e38a32e66816e",
+      "bytes": 6208
     },
     "daemon/activity-previews.mjs": {
       "sha256": "f05aed969209418b42c72b8e8ddebb9006b4376f3e358192df613719a1285e30",
@@ -25,12 +25,12 @@
       "bytes": 2123
     },
     "daemon/paths.mjs": {
-      "sha256": "4255df262298a8b0a0dcc88b40d39cf2f12a3e4210889d409ee1f346bcce1a5b",
+      "sha256": "062c005d635ec43e393a7fce507e323e63e936a5855491af3e45c94dd992ceb7",
       "bytes": 29018
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "ca871d3f9a41542de5986ba6450dfb90fe195ef80ffce6eb6655383a1f364945",
-      "bytes": 56904
+      "sha256": "ed4d1ae76fb308b0ee22c678d51976ea9d44e6a940259810cce2da5a42a73684",
+      "bytes": 59965
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",
@@ -57,11 +57,11 @@
       "bytes": 45676
     },
     "i18n.json": {
-      "sha256": "6a5934d56a12da49c63f1d22c87a330dc4a869796b503b16657aa280a3b88d80",
-      "bytes": 156852
+      "sha256": "3ba172679a23043020ed34874c2fc72af38791f5008d2395da9e6d86a6fedab2",
+      "bytes": 161222
     },
     "installer/cdp-launch.mjs": {
-      "sha256": "a74e7b7437a24541be5582f4d9bd48c9a9c581135124e337b7b040f81c8b75d5",
+      "sha256": "6f67dbeffc81a5fa236252ea73f9a3d363164efd90d0191136ad02a0cdf66eaa",
       "bytes": 28827
     },
     "installer/env.mjs": {
@@ -69,8 +69,8 @@
       "bytes": 13514
     },
     "installer/features.mjs": {
-      "sha256": "a82493355e9d3f23062c5105f9d6fbd33905b79883798bc89beb13c59f1250d2",
-      "bytes": 7772
+      "sha256": "8e419cbb9e73f9398925862b87e33340f8ac0a346da0f209582552651003b5aa",
+      "bytes": 7836
     },
     "installer/manifest.mjs": {
       "sha256": "4001613efc367581f47aa39e7080f39466810a38aff58c373eb654e54da5a651",
@@ -81,8 +81,8 @@
       "bytes": 27292
     },
     "runtime/00-head.js": {
-      "sha256": "22f72ac724904ede6e93031c8f846c6603b7f00d5bf3ed8d35a984427b7e0a43",
-      "bytes": 21039
+      "sha256": "fcee2d31c9cd7f6ce5af24394d3c349b7fe932dd25268d5ca77c92e6c9f9950d",
+      "bytes": 21097
     },
     "runtime/10-guards.js": {
       "sha256": "1512cbbd0e6b73171c022a8ac0d69a56f4c04b3b8e89a6b63427fa69413c1364",
@@ -109,8 +109,8 @@
       "bytes": 53219
     },
     "runtime/60-i18n-engine.js": {
-      "sha256": "e7367bfa57d608de3ebf74d5f319255e761baf882f24ffe9c8c036800f6caba7",
-      "bytes": 76287
+      "sha256": "e7a66e04f7ebada4aba7b3a5696585781461f7e6efee735df2e2901b9912baf5",
+      "bytes": 86380
     },
     "runtime/65-activity-view.js": {
       "sha256": "c00101219a4a82bef317b43440b8fe33b2fec47b1040674cf26c2977ae128ca2",

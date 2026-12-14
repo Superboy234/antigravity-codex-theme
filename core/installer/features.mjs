@@ -106,11 +106,13 @@ export const FEATURE_GROUPS = Object.freeze({
     sparsePaths: [
       '/core/styles/40-prompt-suggestions.css',
       '/core/runtime/70-prompt-suggestions.js',
+      '/core/daemon/protobuf.mjs',
       '/core/daemon/prompt-suggest.mjs'
     ],
     coreRelPaths: [
       'styles/40-prompt-suggestions.css',
       'runtime/70-prompt-suggestions.js',
+      'daemon/protobuf.mjs',
       'daemon/prompt-suggest.mjs'
     ],
     aliases: ['suggest', 'suggestions', 'promptsuggestions', 'prompt-suggestions', 'ghost', 'ghosttext']

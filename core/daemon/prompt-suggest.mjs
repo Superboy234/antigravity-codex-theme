@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parseProto } from './protobuf.mjs';
 
@@ -559,10 +560,16 @@ function extractFirstUserPrompt(payload) {
     .find((chunk) => chunk.trim())?.trim() || '';
 }
 
-export function cleanOrphanedPromptSuggestDbs({
+export async function cleanOrphanedPromptSuggestDbs({
   conversationsDir,
   getDatabaseSync,
   excludeIds,
+  agyBin = '',
+  platform = process.platform,
+  execFileImpl = execFileAsync,
+  allowRealCli = true,
+  chunkSize = 20,
+  cliTimeoutMs = 15_000,
   minAgeMs = 60_000,
   maxScan = 500,
   now = () => Date.now(),
@@ -585,15 +592,33 @@ export function cleanOrphanedPromptSuggestDbs({
   const cutoff = now() - minAgeMs;
   const stat = (file) => fsImpl.lstatSync(file, { throwIfNoEntry: false });
 
-  function cleanDb(dbPath, cid) {
-    if (excluded.has(cid.toLowerCase())) return false;
+  function isUnchangedOrphan(item) {
+    const latestDb = stat(item.dbPath);
+    const latestWal = stat(item.walPath);
+    if (
+      !latestDb?.isFile() ||
+      latestDb.ino !== item.ino ||
+      latestDb.mtimeMs > cutoff ||
+      (latestWal && (!latestWal.isFile() || latestWal.mtimeMs > cutoff))
+    ) {
+      return null;
+    }
+    return latestDb;
+  }
+
+  function inspectCandidate(dbPath, cid) {
+    if (excluded.has(cid.toLowerCase())) return null;
     const walPath = `${dbPath}-wal`;
     const dbStat = stat(dbPath);
     const walStat = stat(walPath);
     if (!dbStat?.isFile() || dbStat.mtimeMs > cutoff ||
-      (walStat && (!walStat.isFile() || walStat.mtimeMs > cutoff))) return false;
+      (walStat && (!walStat.isFile() || walStat.mtimeMs > cutoff))) return null;
 
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    // Cleanly closed WAL-mode DBs have no -wal (or 0-byte -wal); plain readOnly open would create a
+    // fresh 0-byte -wal with mtime=now, tripping the recency guard and littering sidecars on ordinary DBs.
+    const openTarget =
+      !walStat || walStat.size === 0 ? `${pathToFileURL(dbPath).href}?immutable=1` : dbPath;
+    const db = new DatabaseSync(openTarget, { readOnly: true });
     let row;
     try {
       // Apply the size limit after selecting the first user step.
@@ -603,25 +628,11 @@ export function cleanOrphanedPromptSuggestDbs({
     } finally {
       db.close();
     }
-    if (!ORPHAN_PROMPT_SUGGEST_HEADER_RE.test(extractFirstUserPrompt(row?.step_payload))) return false;
-
-    const latestDb = stat(dbPath);
-    const latestWal = stat(walPath);
-    if (!latestDb?.isFile() || latestDb.ino !== dbStat.ino || latestDb.mtimeMs > cutoff ||
-      (latestWal && (!latestWal.isFile() || latestWal.mtimeMs > cutoff))) return false;
-    fsImpl.rmSync(dbPath, { force: true });
-    result.bytesReclaimed += latestDb.size;
-    for (const file of [walPath, `${dbPath}-shm`]) {
-      try {
-        const sidecar = stat(file);
-        if (!sidecar?.isFile()) continue;
-        fsImpl.rmSync(file, { force: true });
-        result.bytesReclaimed += sidecar.size;
-      } catch {}
-    }
-    return true;
+    if (!ORPHAN_PROMPT_SUGGEST_HEADER_RE.test(extractFirstUserPrompt(row?.step_payload))) return null;
+    return { cid, dbPath, walPath, ino: dbStat.ino };
   }
 
+  const matched = [];
   try {
     // Bound directory reads too, allowing for two SQLite sidecars per DB.
     for (let i = 0; i < maxScan * 3 && result.scanned < maxScan; i += 1) {
@@ -632,8 +643,9 @@ export function cleanOrphanedPromptSuggestDbs({
       if (cid.length !== 36 || !SAFE_CONVERSATION_ID_RE.test(cid)) continue;
       result.scanned += 1;
       try {
-        if (cleanDb(path.join(conversationsDir, entry.name), cid)) {
-          result.cleaned += 1;
+        const candidate = inspectCandidate(path.join(conversationsDir, entry.name), cid);
+        if (candidate) {
+          matched.push(candidate);
           continue;
         }
       } catch {}
@@ -644,6 +656,89 @@ export function cleanOrphanedPromptSuggestDbs({
   } finally {
     try { dir.closeSync(); } catch {}
   }
+
+  if (matched.length === 0) return result;
+
+  const canUseCli = Boolean(
+    agyBin &&
+      typeof execFileImpl === 'function' &&
+      (allowRealCli || execFileImpl !== execFileAsync)
+  );
+  const remaining = [];
+
+  if (canUseCli) {
+    const isWin = platform === 'win32';
+    const extraPath = isWin
+      ? ''
+      : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
+    const useShell = isWin && /\.(cmd|bat)$/i.test(agyBin);
+    const stepSize = Math.max(1, Number(chunkSize) || 20);
+    for (let i = 0; i < matched.length; i += stepSize) {
+      const liveChunk = [];
+      for (const item of matched.slice(i, i + stepSize)) {
+        const latestDb = isUnchangedOrphan(item);
+        if (!latestDb) {
+          result.skipped += 1;
+          continue;
+        }
+        const walSize = stat(item.walPath)?.size || 0;
+        const shmSize = stat(`${item.dbPath}-shm`)?.size || 0;
+        liveChunk.push({ ...item, expectedBytes: latestDb.size + walSize + shmSize });
+      }
+      if (liveChunk.length === 0) continue;
+      try {
+        await execFileImpl(
+          agyBin,
+          ['conversations', 'clean', '--yes', ...liveChunk.map((item) => item.cid)],
+          {
+            cwd: os.tmpdir(),
+            timeout: cliTimeoutMs,
+            maxBuffer: 512 * 1024,
+            shell: useShell,
+            windowsHide: true,
+            env: {
+              ...process.env,
+              PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
+            }
+          }
+        );
+      } catch {}
+      for (const item of liveChunk) {
+        if (!stat(item.dbPath)) {
+          result.cleaned += 1;
+          result.bytesReclaimed += item.expectedBytes;
+        } else {
+          remaining.push(item);
+        }
+      }
+    }
+  } else {
+    remaining.push(...matched);
+  }
+
+  for (const item of remaining) {
+    try {
+      const latestDb = isUnchangedOrphan(item);
+      if (!latestDb) {
+        result.skipped += 1;
+        continue;
+      }
+      fsImpl.rmSync(item.dbPath, { force: true });
+      result.bytesReclaimed += latestDb.size;
+      for (const file of [item.walPath, `${item.dbPath}-shm`]) {
+        try {
+          const sidecar = stat(file);
+          if (!sidecar?.isFile()) continue;
+          fsImpl.rmSync(file, { force: true });
+          result.bytesReclaimed += sidecar.size;
+        } catch {}
+      }
+      result.cleaned += 1;
+    } catch {
+      result.skipped += 1;
+    }
+  }
+
   return result;
 }
 
@@ -791,11 +886,17 @@ export function createPromptSuggestionEngine({
         if (!DatabaseSync) return;
         const excludeIds = new Set([proc, ...stoppingProcs].map((child) => childConversationIds.get(child)));
         excludeIds.delete(undefined);
+        const agyBin = getAgyBin();
+        const allowRealCli = spawnImpl === spawn;
         for (const conversationsDir of new Set(getConversationsDirs())) {
-          cleanOrphanedPromptSuggestDbs({
+          await cleanOrphanedPromptSuggestDbs({
             conversationsDir,
             getDatabaseSync: () => DatabaseSync,
             excludeIds,
+            agyBin,
+            platform,
+            execFileImpl,
+            allowRealCli,
             minAgeMs: orphanMinAgeMs,
             now
           });

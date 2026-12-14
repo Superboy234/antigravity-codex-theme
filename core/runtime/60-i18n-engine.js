@@ -89,7 +89,7 @@
     }
 
     const CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR =
-      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics';
+      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble:not([data-testid="rewind-request-step"] .agy-user-bubble), .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics';
     const TEXT_IMMUTABLE_EXCLUDE_SELECTOR = 'textarea, input, ' + CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR;
 
     const mergedExcludeParts = splitTopLevelSelectors(DEFAULT_EXCLUDE_I18N);
@@ -177,9 +177,35 @@
     const RE_UPLOAD_ALL_LOCAL = /^Upload all local\s*\((\d+)\)$/i;
     const RE_SHOW_N_MORE = /^Show\s+([\d,]+)\s+more(?:\s*\(([\d,]+)\s+remaining\))?$/i;
     const RE_USE_BANKED_RESET_LEFT = /^Use banked reset\s*\((\d+)\s+left\)$/i;
-    const RE_BANKED_RESET_EXPIRES = /^·\s*Expires\s+(.+?)\s*\((\d+)d left\)$/i;
+    const RE_BANKED_RESET_EXPIRES = /^(?:(.+?)\s+)?·\s*Expires\s+(.+?)\s*\((\d+)\s*(?:d|days?|天|日)\s+left\)$/i;
+    const RE_BANKED_REDEEMED = /^Redeemed\s+([^\r\n!]{1,80})!\s*([^\r\n]{1,100}?)\s+(?:are|is)\s+back\s+to\s+100%\.?$/i;
     const RE_BANKED_N_AVAILABLE = /^(\d+)\s+(?:banked\s+resets?\s+)?available$/i;
     const RE_BANKED_N_LEFT = /^(\d+)\s+left$/i;
+    const RE_CHOOSE_MODEL_FOR = /^Choose model for\s+([^\r\n]{1,60})$/;
+    const RE_MODELS_FOR = /^Models for\s+([^\r\n]{1,60})$/;
+    const RE_BACK_TO_MODES = /^Back to modes,\s*choose model for\s+([^\r\n]{1,60})$/i;
+    const RE_CHANGE_MODE_MODEL = /^Change\s+([^\r\n]{1,60}?)\s+model,\s*currently\s+([^\r\n]+)$/;
+    const RE_THINKING_EFFORT_FOR = /^Thinking effort for\s+([^\r\n]{1,80})$/;
+    const RE_REVIEW_N_COMMENTS = /^Review\s+(\d+)\s+comments?$/i;
+    const RE_PROCEED_PLAN_COMMENTS = /^Proceed with implementation plan and\s+(\d+)\s+comments?$/i;
+    const RE_UPDATE_INTERRUPT_CONVS =
+      /^You have\s+(\d+)\s+conversations in progress\.\s*Updating will interrupt them, and they will automatically resume once the update completes\.?$/i;
+    const RE_UPDATE_CANCEL_CONVS =
+      /^You have\s+(\d+)\s+conversations in progress\.\s*Updating will cancel them and you['’]ll need to manually restart them\.?$/i;
+    const RE_N_INVITES_REVIEW = /^(\d+)\s+invites?,\s*review project invitations$/i;
+    const RE_N_INVITES = /^(\d+)\s+invites?$/i;
+    const RE_N_PROJECT_INVITATIONS = /^(\d+)\s+project invitations?$/i;
+    const RE_INVITE_ACTION_TO = /^(Accept|Decline)\s+invitation to\s+([^\r\n]{1,100})$/;
+    const RE_DECLINED_INVITE_TO = /^Declined invite to\s+([^\r\n]{1,100})$/;
+    const RE_BLOCKED_OR_SLOW_EMBED = /^Blocked or slow to embed\.\s*Open it in\s+([^\r\n]{1,60}?)\s+instead\.?$/i;
+    const RE_OPEN_IN_WORKSPACE = /^Open in\s+([^\r\n]{1,60})$/;
+    const RE_QUEUED_SHORTCUT_HINT =
+      /^((?:⌘|⌥)?[⏎↩]|(?:Ctrl\+|Alt\+)?Enter)\s+(Sends immediately|Queues after the turn|On empty prompt, sends next in queue)$/;
+    const QUEUED_SHORTCUT_HINT_MAP = {
+      'Sends immediately': '立即发送',
+      'Queues after the turn': '当前轮次结束后排队发送',
+      'On empty prompt, sends next in queue': '输入框为空时发送队列中的下一条'
+    };
     const RE_RESTART_TO_APPLY = /^Changes take effect after (?:restarting|relaunching)\s+(.+?)\.?$/i;
     const RE_UNTIL_TOMORROW = /^Until Tomorrow,\s*(.+?)\.?$/i;
     const RE_WINDOW_MINIMIZED = /^(.+?)\s+is minimized$/;
@@ -723,7 +749,51 @@
         const mMin = trimmed.match(RE_WINDOW_MINIMIZED);
         if (mMin) return mMin[1].trim() + ' 已最小化';
       }
+      if (contextEl.closest('[data-testid="rewind-request-step"]')) {
+        const hasTitleAttr = Boolean(contextEl.getAttribute && contextEl.getAttribute('title'));
+        if (!isAttr && !hasTitleAttr && trimmed === 'Rewind to before') return '回退至此之前';
+        if (!isAttr && !hasTitleAttr && trimmed === 'Rewind') return '回退';
+        if (isAttr && !isTruncatedTooltipMirror && contextEl.closest('button')) return baseVal;
+        return null;
+      }
+      if (trimmed === 'Thinking' && contextEl.closest('[data-testid="model-selector-mode-row"]')) {
+        return '思考';
+      }
+      if (trimmed === 'Update' && baseVal === undefined && contextEl.closest('[data-testid="update-confirm-modal-confirm"]')) {
+        return '更新';
+      }
+      if (baseVal === undefined && contextEl.closest('[data-testid="image-diff-view"]')) {
+        if (trimmed === 'Before') return '修改前';
+        if (trimmed === 'After') return '修改后';
+      }
+      if (baseVal === undefined && contextEl.closest('[data-testid="project-invites-popover"]')) {
+        if (trimmed === 'Admin') return '管理员';
+        if (trimmed === 'Member') return '成员';
+        if (trimmed === 'Accept') return '接受';
+        if (trimmed === 'Decline') return '拒绝';
+      }
+      if (trimmed === 'Review' && contextEl.closest('[data-testid="artifact-review-trigger"]')) {
+        return '审阅';
+      }
+      if (!isAttr && contextEl.closest('[data-testid="artifact-review-popup"]')) {
+        if (trimmed === 'Review') return '查看 ';
+        if (trimmed === 'comment') return ' 条评论';
+        if (
+          trimmed === 's' &&
+          (contextEl.tagName === 'H2' || contextEl.tagName === 'SPAN') &&
+          /comment|评论/i.test(contextEl.textContent || '')
+        ) {
+          return '';
+        }
+      }
       return baseVal;
+    }
+
+    function formatGuidedModeLabelZh(rawMode) {
+      const m = String(rawMode || '').trim();
+      if (!m) return '';
+      if (m === 'Thinking') return '思考';
+      return lookupRawDict(m) || m;
     }
 
     function lookupRawDict(trimmed) {
@@ -835,19 +905,75 @@
         if (mProjects) return replaceTrimmed(raw, trimmed, mProjects[1] + ' 个项目');
         const mCallsMb = trimmed.match(RE_CALLS_MB);
         if (mCallsMb) return replaceTrimmed(raw, trimmed, mCallsMb[1] + ' 次通话 · ' + mCallsMb[2]);
+        const mInvitesRev = trimmed.match(RE_N_INVITES_REVIEW);
+        if (mInvitesRev) return replaceTrimmed(raw, trimmed, mInvitesRev[1] + ' 个邀请，查看项目邀请');
+        const mInvites = trimmed.match(RE_N_INVITES);
+        if (mInvites) return replaceTrimmed(raw, trimmed, mInvites[1] + ' 个邀请');
+        const mProjInvites = trimmed.match(RE_N_PROJECT_INVITATIONS);
+        if (mProjInvites) return replaceTrimmed(raw, trimmed, mProjInvites[1] + ' 个项目邀请');
         return null;
       }
 
-      if (c0 === 183) {
+      if (
+        trimmed.length < 64 &&
+        (c0 === 0x2318 || c0 === 0x2325 || c0 === 0x23ce || c0 === 0x21a9 || c0 === 65 || c0 === 67 || c0 === 69)
+      ) {
+        const mQueueHint = trimmed.match(RE_QUEUED_SHORTCUT_HINT);
+        if (mQueueHint) {
+          return replaceTrimmed(raw, trimmed, mQueueHint[1] + ' ' + QUEUED_SHORTCUT_HINT_MAP[mQueueHint[2]]);
+        }
+      }
+
+      if (trimmed.includes('· Expires ')) {
         const mBankExp = trimmed.match(RE_BANKED_RESET_EXPIRES);
         if (mBankExp) {
-          return replaceTrimmed(raw, trimmed, '· 过期时间：' + mBankExp[1].trim() + '（剩余 ' + mBankExp[2] + ' 天）');
+          const covRaw = mBankExp[1] ? mBankExp[1].trim() : '';
+          const covZh = covRaw ? lookupRawDict(covRaw) || covRaw : '';
+          const prefix = covZh ? covZh + ' · ' : '· ';
+          return replaceTrimmed(raw, trimmed, prefix + '过期时间：' + mBankExp[2].trim() + '（剩余 ' + mBankExp[3] + ' 天）');
         }
+      }
+      if (c0 === 183) {
         return null;
       }
 
       const firstUpper = trimmed[0].toUpperCase();
-      if (firstUpper === 'C') {
+      if (firstUpper === 'B') {
+        const mBackModes = trimmed.match(RE_BACK_TO_MODES);
+        if (mBackModes) {
+          return replaceTrimmed(raw, trimmed, '返回模式列表，为 ' + formatGuidedModeLabelZh(mBackModes[1]) + ' 选择模型');
+        }
+        const mSlowEmbed = trimmed.match(RE_BLOCKED_OR_SLOW_EMBED);
+        if (mSlowEmbed) {
+          const wsRaw = mSlowEmbed[1].trim();
+          const wsZh = wsRaw === 'Workspace' ? '工作区' : lookupRawDict(wsRaw) || wsRaw;
+          return replaceTrimmed(raw, trimmed, '内嵌加载受阻或较慢，请改在 ' + wsZh + ' 中打开。');
+        }
+      } else if (firstUpper === 'C') {
+        const mChooseMode = trimmed.match(RE_CHOOSE_MODEL_FOR);
+        if (mChooseMode) {
+          return replaceTrimmed(raw, trimmed, '为 ' + formatGuidedModeLabelZh(mChooseMode[1]) + ' 选择模型');
+        }
+        const mChangeMode = trimmed.match(RE_CHANGE_MODE_MODEL);
+        if (mChangeMode) {
+          const modeZh = formatGuidedModeLabelZh(mChangeMode[1]);
+          let mName = mChangeMode[2].trim();
+          let noteZh = '';
+          const dotIdx = mName.indexOf('. ');
+          if (dotIdx > 0) {
+            const maybeNote = mName.slice(dotIdx + 2).trim();
+            const noteStem = maybeNote.endsWith('.') ? maybeNote.slice(0, -1).trim() : maybeNote;
+            const noteHit =
+              lookupRawDict(maybeNote) ||
+              (noteStem !== maybeNote ? lookupRawDict(noteStem) : undefined) ||
+              translateQuotaExhaustedZh(maybeNote);
+            if (typeof noteHit === 'string' && noteHit) {
+              mName = mName.slice(0, dotIdx).trim();
+              noteZh = '（' + noteHit.replace(/。$/, '') + '）';
+            }
+          }
+          return replaceTrimmed(raw, trimmed, '更改 ' + modeZh + ' 模型，当前：' + mName + noteZh);
+        }
         const mCtxFull = trimmed.match(RE_CONTEXT_WINDOW_FULL);
         if (mCtxFull) {
           const prefix = mCtxFull[1] ? '上下文窗口约已占用 ' : '上下文窗口已占用 ';
@@ -907,6 +1033,10 @@
         const activeSearch = translateEphemeralActive(trimmed, contextEl);
         if (activeSearch) return replaceTrimmed(raw, trimmed, activeSearch);
       } else if (firstUpper === 'P') {
+        const mProceedPlan = trimmed.match(RE_PROCEED_PLAN_COMMENTS);
+        if (mProceedPlan) {
+          return replaceTrimmed(raw, trimmed, '继续执行实施计划并附带 ' + mProceedPlan[1] + ' 条评论');
+        }
         const mPermDel = trimmed.match(RE_PERM_DELETE);
         if (mPermDel) {
           return replaceTrimmed(raw, trimmed, '永久删除 ' + mPermDel[1] + ' 及 ' + mPermDel[2] + ' 个进行中的会话。');
@@ -917,6 +1047,8 @@
         }
       } else if (firstUpper === 'W' || firstUpper === 'M') {
         if (firstUpper === 'M') {
+          const mModelsFor = trimmed.match(RE_MODELS_FOR);
+          if (mModelsFor) return replaceTrimmed(raw, trimmed, formatGuidedModeLabelZh(mModelsFor[1]) + ' 可选模型');
           const mMoveGrp = trimmed.match(RE_MOVE_TO_GROUP_NAMED);
           if (mMoveGrp) return replaceTrimmed(raw, trimmed, '移至分组：' + mMoveGrp[1].trim());
           const mManageApp = trimmed.match(RE_MANAGE_APP_SETTINGS);
@@ -940,6 +1072,8 @@
           if (mWorked) return replaceTrimmed(raw, trimmed, '已工作 ' + mWorked[1]);
         }
       } else if (firstUpper === 'T') {
+        const mEffortFor = trimmed.match(RE_THINKING_EFFORT_FOR);
+        if (mEffortFor) return replaceTrimmed(raw, trimmed, mEffortFor[1].trim() + ' 的思考强度');
         const mThought = trimmed.match(RE_THOUGHT_FOR);
         if (mThought) return replaceTrimmed(raw, trimmed, '已思考 ' + mThought[1]);
         const mThinking = trimmed.match(RE_THINKING_FOR);
@@ -995,6 +1129,17 @@
         if (mOpenSub) return replaceTrimmed(raw, trimmed, '打开子智能体：' + mOpenSub[1].trim());
         const mOpenHandle = trimmed.match(RE_SWARM_OPEN_HANDLE);
         if (mOpenHandle) return replaceTrimmed(raw, trimmed, '打开 ' + mOpenHandle[1]);
+        const mOpenWs = trimmed.match(RE_OPEN_IN_WORKSPACE);
+        if (
+          mOpenWs &&
+          contextEl &&
+          contextEl.closest &&
+          contextEl.closest('[data-testid="preview-banner-switch-to-workspace"], [data-testid="browser-pane"]')
+        ) {
+          const wsRaw = mOpenWs[1].trim();
+          const wsZh = wsRaw === 'Workspace' ? '工作区' : lookupRawDict(wsRaw) || wsRaw;
+          return replaceTrimmed(raw, trimmed, '在 ' + wsZh + ' 中打开');
+        }
       } else if (firstUpper === 'G') {
         const mGoBoard = trimmed.match(RE_SWARM_GOTO_SEQ);
         if (mGoBoard) return replaceTrimmed(raw, trimmed, '跳转到看板中的 #' + mGoBoard[1]);
@@ -1010,6 +1155,18 @@
           if (mLoadEarlier) return replaceTrimmed(raw, trimmed, '正在加载更早的发言…（还有 ' + mLoadEarlier[1] + ' 条更早）');
         }
         if (firstUpper === 'R') {
+          const mBankRedeem = trimmed.match(RE_BANKED_REDEEMED);
+          if (mBankRedeem) {
+            const rLabel = mBankRedeem[1].trim();
+            const rCov = mBankRedeem[2].trim();
+            const rLabelZh = lookupRawDict(rLabel) || rLabel;
+            const rCovZh = lookupRawDict(rCov) || rCov;
+            return replaceTrimmed(raw, trimmed, '已兑换 ' + rLabelZh + '！' + rCovZh + ' 已恢复至 100%。');
+          }
+          const mReviewComments = trimmed.match(RE_REVIEW_N_COMMENTS);
+          if (mReviewComments) {
+            return replaceTrimmed(raw, trimmed, '查看 ' + mReviewComments[1] + ' 条评论');
+          }
           const mRenderFile = trimmed.match(RE_SWARM_RENDERING_FILE);
           if (mRenderFile) return replaceTrimmed(raw, trimmed, '正在渲染 ' + mRenderFile[1] + '…');
           const mRemProj = trimmed.match(RE_SURFACE_PROJECT_BRANCH);
@@ -1061,6 +1218,14 @@
           }
         }
       } else if (firstUpper === 'D') {
+        const mDeclineInv = trimmed.match(RE_INVITE_ACTION_TO);
+        if (mDeclineInv) {
+          return replaceTrimmed(raw, trimmed, '拒绝对 ' + mDeclineInv[2].trim() + ' 的邀请');
+        }
+        const mDeclinedInv = trimmed.match(RE_DECLINED_INVITE_TO);
+        if (mDeclinedInv) {
+          return replaceTrimmed(raw, trimmed, '已拒绝对 ' + mDeclinedInv[1].trim() + ' 的邀请');
+        }
         const mDelEnt = trimmed.match(RE_DELETE_ENTITY);
         if (mDelEnt) {
           const entMap = { project: '项目', workspace: '工作区', group: '分组', conversation: '对话' };
@@ -1119,6 +1284,22 @@
           return replaceTrimmed(raw, trimmed, '正在打包 ' + mZip[1] + '…');
         }
       } else if (firstUpper === 'Y') {
+        const mUpdInt = trimmed.match(RE_UPDATE_INTERRUPT_CONVS);
+        if (mUpdInt) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '您有 ' + mUpdInt[1] + ' 个进行中的会话。更新会将其暂停，更新完成后将自动恢复。'
+          );
+        }
+        const mUpdCan = trimmed.match(RE_UPDATE_CANCEL_CONVS);
+        if (mUpdCan) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '您有 ' + mUpdCan[1] + ' 个进行中的会话。更新会将其取消，之后需要您手动重新启动。'
+          );
+        }
         const mPlan = trimmed.match(RE_YOUR_PLAN);
         if (mPlan) {
           return replaceTrimmed(raw, trimmed, '当前套餐：' + mPlan[1].trim());
@@ -1148,6 +1329,10 @@
         const mQuotaY = translateQuotaExhaustedZh(trimmed);
         if (mQuotaY) return replaceTrimmed(raw, trimmed, mQuotaY);
       } else if (firstUpper === 'A') {
+        const mAcceptInv = trimmed.match(RE_INVITE_ACTION_TO);
+        if (mAcceptInv) {
+          return replaceTrimmed(raw, trimmed, '接受对 ' + mAcceptInv[2].trim() + ' 的邀请');
+        }
         const mCred = trimmed.match(RE_AVAILABLE_AI_CREDITS);
         if (mCred) {
           return replaceTrimmed(raw, trimmed, '可用 AI 点数：' + mCred[1].trim());
@@ -1290,9 +1475,9 @@
 
     function translateTextNode(node) {
       const currentVal = node.nodeValue;
-      if (!currentVal) return;
-
       const rec = origTextMap.get(node);
+      if (!currentVal && !(rec && rec.lastVal === '')) return;
+
       if (rec && rec.lastVal === currentVal && rec.ver === PATCH_VERSION) {
         return;
       }

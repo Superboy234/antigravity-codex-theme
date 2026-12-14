@@ -42,16 +42,16 @@ async function orphanDbFixture(t) {
     bytes
   ]);
   const userPrompt = (text) => field([0x9a, 0x01], field([0x12], Buffer.from(text)));
-  function writeDb(cid, steps = [[14, userPrompt(header)]], { wal = false } = {}) {
+  function writeDb(cid, steps = [[14, userPrompt(header)]], { wal = false, walCheckpointed = false } = {}) {
     const file = path.join(conversationsDir, `${cid}.db`);
-    const source = wal ? `${file}.fixture` : file;
+    const source = wal && !walCheckpointed ? `${file}.fixture` : file;
     const db = new DatabaseSync(source);
     try {
       if (wal) db.exec('PRAGMA journal_mode=WAL');
       db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)');
       const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?)');
       steps.forEach(([type, payload], idx) => insert.run(idx, type, payload));
-      if (wal) {
+      if (wal && !walCheckpointed) {
         // Snapshot before close so SQLite leaves uncheckpointed commits in the WAL.
         for (const suffix of ['', '-wal', '-shm']) {
           fs.copyFileSync(`${source}${suffix}`, `${file}${suffix}`);
@@ -83,7 +83,7 @@ test('startup cleanup recognizes current and historical worker headers in the fi
   const removed = [current, historical, fallback, `${historical}-wal`, `${historical}-shm`];
   const bytesReclaimed = removed.reduce((total, file) => total + fs.statSync(file).size, 0);
 
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => DatabaseSync, now }), {
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => DatabaseSync, now }), {
     scanned: 5, cleaned: 3, bytesReclaimed, skipped: 2
   });
   for (const file of removed) assert.equal(fs.existsSync(file), false, file);
@@ -103,12 +103,12 @@ test('startup cleanup skips excluded, recent, and unreadable DBs and caps the sc
   age(corrupt);
   const opts = { conversationsDir, getDatabaseSync: () => DatabaseSync, excludeIds: new Set([UUID_A]), now };
   const empty = { scanned: 0, cleaned: 0, bytesReclaimed: 0, skipped: 0 };
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, maxScan: 1 }), { ...empty, scanned: 1, skipped: 1 });
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs(opts), { ...empty, scanned: 4, skipped: 4 });
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ ...opts, maxScan: 1 }), { ...empty, scanned: 1, skipped: 1 });
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs(opts), { ...empty, scanned: 4, skipped: 4 });
   for (const file of [excluded, recent, recentWal, `${recentWal}-wal`, corrupt]) assert.equal(fs.existsSync(file), true, file);
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, getDatabaseSync: () => null }), empty);
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: path.join(conversationsDir, 'missing') }), empty);
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: '' }), empty);
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ ...opts, getDatabaseSync: () => null }), empty);
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: path.join(conversationsDir, 'missing') }), empty);
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: '' }), empty);
 });
 
 test('startup cleanup closes SQLite before unlink and skips a DB Windows refuses to remove', async (t) => {
@@ -134,7 +134,7 @@ test('startup cleanup closes SQLite before unlink and skips a DB Windows refuses
     if (file === blocked) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
     fs.rmSync(file, options);
   } };
-  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => ObservedDb, fsImpl, now }), {
+  assert.deepEqual(await cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => ObservedDb, fsImpl, now }), {
     scanned: 2, cleaned: 1, bytesReclaimed: size, skipped: 1
   });
   assert.deepEqual(attempts.sort(), [[blocked, false], [other, false]].sort());
@@ -142,7 +142,79 @@ test('startup cleanup closes SQLite before unlink and skips a DB Windows refuses
   assert.equal(fs.existsSync(other), false);
 });
 
-test('engine schedules startup cleanup once and protects a live worker conversation', async (t) => {
+test('startup cleanup prefers batched agy conversations clean --yes before rmSync fallback and respects Windows .cmd shell', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  const f1 = writeDb(UUID_A);
+  const f2 = writeDb(UUID_B);
+  const f3 = writeDb(UUID_C);
+  const totalBytes = [f1, f2, f3].reduce((acc, f) => acc + fs.statSync(f).size, 0);
+  let dbOpen = false;
+  class ObservedDb {
+    constructor(...args) {
+      this.db = new DatabaseSync(...args);
+      dbOpen = true;
+    }
+    prepare(sql) { return this.db.prepare(sql); }
+    close() {
+      this.db.close();
+      dbOpen = false;
+    }
+  }
+
+  const cliCalls = [];
+  const res = await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => ObservedDb,
+    agyBin: 'C:\\Users\\demo\\agy.cmd',
+    platform: 'win32',
+    chunkSize: 2,
+    now,
+    execFileImpl: async (bin, args, opts) => {
+      assert.equal(dbOpen, false, 'SQLite handles must be closed before invoking agy CLI');
+      cliCalls.push({ bin, args, shell: opts.shell, windowsHide: opts.windowsHide });
+      // First chunk succeeds via CLI; second chunk throws to exercise rmSync fallback
+      if (cliCalls.length === 1) {
+        for (const cid of args.slice(3)) {
+          fs.rmSync(path.join(conversationsDir, `${cid}.db`), { force: true });
+        }
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error('simulated cli failure');
+    }
+  });
+
+  assert.equal(cliCalls.length, 2, '3 orphans with chunkSize=2 must batch into 2 CLI calls');
+  assert.equal(cliCalls[0].bin, 'C:\\Users\\demo\\agy.cmd');
+  assert.deepEqual(cliCalls[0].args.slice(0, 3), ['conversations', 'clean', '--yes']);
+  assert.equal(cliCalls[0].args.length, 5);
+  assert.equal(cliCalls[0].shell, true);
+  assert.equal(cliCalls[0].windowsHide, true);
+  assert.equal(cliCalls[1].args.length, 4);
+  assert.deepEqual(res, { scanned: 3, cleaned: 3, bytesReclaimed: totalBytes, skipped: 0 });
+  for (const file of [f1, f2, f3]) assert.equal(fs.existsSync(file), false, file);
+});
+
+test('startup cleanup cleans cleanly-closed WAL-mode orphan DBs without creating -wal/-shm sidecars on ordinary WAL DBs', async (t) => {
+  const { DatabaseSync, conversationsDir, now, userPrompt, writeDb } = await orphanDbFixture(t);
+  const walOrphan = writeDb(UUID_A, undefined, { wal: true, walCheckpointed: true });
+  const walOrdinary = writeDb(UUID_B, [[14, userPrompt('Regular user conversation')]], { wal: true, walCheckpointed: true });
+  assert.equal(fs.existsSync(`${walOrphan}-wal`), false);
+  assert.equal(fs.existsSync(`${walOrdinary}-wal`), false);
+  const expectedBytes = fs.statSync(walOrphan).size;
+
+  const res = await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => DatabaseSync,
+    now
+  });
+  assert.deepEqual(res, { scanned: 2, cleaned: 1, bytesReclaimed: expectedBytes, skipped: 1 });
+  assert.equal(fs.existsSync(walOrphan), false, 'cleanly-closed WAL orphan DB must not be self-skipped by readOnly -wal creation');
+  assert.equal(fs.existsSync(walOrdinary), true);
+  assert.equal(fs.existsSync(`${walOrdinary}-wal`), false, 'scanning ordinary WAL DB must not leave a 0-byte -wal sidecar');
+  assert.equal(fs.existsSync(`${walOrdinary}-shm`), false, 'scanning ordinary WAL DB must not leave a -shm sidecar');
+});
+
+test('engine schedules startup cleanup once, uses agy CLI clean when available, and protects a live worker conversation', async (t) => {
   const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const active = writeDb(UUID_A);
@@ -150,10 +222,19 @@ test('engine schedules startup cleanup once and protects a live worker conversat
   const openDir = t.mock.method(fs, 'opendirSync');
   let dirReads = 0;
   let worker;
+  const cliCalls = [];
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
     resolveBin: () => '/usr/local/bin/agy',
     spawnImpl: (...args) => (worker = createMockChild(...args)),
+    execFileImpl: async (bin, args) => {
+      cliCalls.push({ bin, args });
+      for (const cid of args.slice(3)) {
+        fs.rmSync(path.join(conversationsDir, `${cid}.db`), { force: true });
+      }
+      return { stdout: '', stderr: '' };
+    },
     getConversationsDirs: () => { dirReads += 1; return [conversationsDir, conversationsDir]; },
     getDatabaseSync: () => DatabaseSync,
     orphanCleanupDelayMs: 20,
@@ -167,13 +248,17 @@ test('engine schedules startup cleanup once and protects a live worker conversat
   assert.equal(engine.warmup(), true);
   warmWorker(worker, UUID_A);
   t.mock.timers.tick(19);
+  await new Promise((r) => setImmediate(r));
   assert.equal(fs.existsSync(orphan), true);
   t.mock.timers.tick(1);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(cliCalls, [{ bin: '/usr/local/bin/agy', args: ['conversations', 'clean', '--yes', UUID_B] }]);
   assert.equal(fs.existsSync(orphan), false);
   assert.equal(fs.existsSync(active), true);
   const later = writeDb(UUID_C);
   engine.syncState();
   t.mock.timers.tick(20);
+  await new Promise((r) => setImmediate(r));
   assert.equal(dirReads, 1);
   assert.equal(openDir.mock.callCount(), 1);
   assert.equal(fs.existsSync(later), true);
@@ -185,7 +270,9 @@ test('engine cancels pending startup cleanup on disable and full stop', async (t
   const orphan = writeDb(UUID_A);
   const modules = { promptSuggestions: true };
   const engine = createPromptSuggestionEngine({
+    platform: 'darwin',
     getConfig: () => ({ enabled: true, modules }),
+    resolveBin: () => '',
     getConversationsDirs: () => [conversationsDir],
     getDatabaseSync: () => DatabaseSync,
     orphanCleanupDelayMs: 20,
@@ -196,15 +283,18 @@ test('engine cancels pending startup cleanup on disable and full stop', async (t
   engine.syncState();
   modules.promptSuggestions = true;
   t.mock.timers.tick(20);
+  await new Promise((r) => setImmediate(r));
   assert.equal(fs.existsSync(orphan), true);
 
   engine.syncState();
   engine.stop({ terminateAll: true });
   t.mock.timers.tick(20);
+  await new Promise((r) => setImmediate(r));
   assert.equal(fs.existsSync(orphan), true);
 
   engine.syncState();
   t.mock.timers.tick(20);
+  await new Promise((r) => setImmediate(r));
   assert.equal(fs.existsSync(orphan), false);
 });
 

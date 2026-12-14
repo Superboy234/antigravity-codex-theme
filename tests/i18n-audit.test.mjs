@@ -296,7 +296,15 @@ test('core/i18n.json has zero case-insensitive duplicates, zero identity keys, a
     'Name',
     'Tomorrow',
     'Status',
-    'Repo'
+    'Repo',
+    'Update',
+    'Rewind',
+    'Before',
+    'After',
+    'Admin',
+    'Member',
+    'Accept',
+    'Decline'
   ];
   for (const w of scopedShortWords) {
     assert.equal(
@@ -1408,6 +1416,230 @@ test('60-i18n-engine preserves Array.prototype.map intrinsics, handles CustomMod
       false,
       'ENABLED: false must restore original native Array.prototype.map'
     );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('60-i18n-engine handles Antigravity 2.40.0 dynamic templates, split comment plural nodes, and data-testid-scoped labels without leaking into unscoped text', () => {
+  const dynamicCases = [
+    ['Gemini 5h & 7d · Expires Dec 31 (5d left)', 'Gemini 5h & 7d · 过期时间：Dec 31（剩余 5 天）'],
+    ['Gemini limits · Expires Dec 31 (5 days left)', 'Gemini 额度 · 过期时间：Dec 31（剩余 5 天）'],
+    ['· Expires Apr 20 (5d left)', '· 过期时间：Apr 20（剩余 5 天）'],
+    ['Redeemed Gemini quota reset! Gemini limits are back to 100%.', '已兑换 Gemini 额度重置！Gemini 额度 已恢复至 100%。'],
+    ['Redeemed Weekly reset! Gemini 5-hour limit is back to 100%.', '已兑换 Weekly reset！Gemini 5-hour limit 已恢复至 100%。'],
+    ['Choose model for Fast', '为 快速 选择模型'],
+    ['Models for Fast', '快速 可选模型'],
+    ['Back to modes, choose model for Thinking', '返回模式列表，为 思考 选择模型'],
+    ['Change Fast model, currently Gemini 4 Neon', '更改 快速 模型，当前：Gemini 4 Neon'],
+    [
+      'Change Thinking model, currently Gemini 4 Neon. Your quota for this model is running low.',
+      '更改 思考 模型，当前：Gemini 4 Neon（该模型的可用配额即将耗尽）'
+    ],
+    [
+      'Change Fast model, currently Gemini 4 Neon. Your quota for this model has been reached.',
+      '更改 快速 模型，当前：Gemini 4 Neon（该模型的配额已用尽）'
+    ],
+    ['Thinking effort for Gemini 4 Neon', 'Gemini 4 Neon 的思考强度'],
+    ['Review 3 comments', '查看 3 条评论'],
+    ['Proceed with implementation plan and 1 comment', '继续执行实施计划并附带 1 条评论'],
+    ['Proceed with implementation plan and 3 comments', '继续执行实施计划并附带 3 条评论'],
+    [
+      'You have 2 conversations in progress. Updating will interrupt them, and they will automatically resume once the update completes.',
+      '您有 2 个进行中的会话。更新会将其暂停，更新完成后将自动恢复。'
+    ],
+    [
+      "You have 3 conversations in progress. Updating will cancel them and you'll need to manually restart them.",
+      '您有 3 个进行中的会话。更新会将其取消，之后需要您手动重新启动。'
+    ],
+    ['1 invite', '1 个邀请'],
+    ['3 invites', '3 个邀请'],
+    ['1 project invitation', '1 个项目邀请'],
+    ['4 project invitations', '4 个项目邀请'],
+    ['2 invites, review project invitations', '2 个邀请，查看项目邀请'],
+    ['Accept invitation to Team Alpha', '接受对 Team Alpha 的邀请'],
+    ['Decline invitation to Team Alpha', '拒绝对 Team Alpha 的邀请'],
+    ['Declined invite to Team Alpha', '已拒绝对 Team Alpha 的邀请'],
+    ['Blocked or slow to embed. Open it in Workspace instead.', '内嵌加载受阻或较慢，请改在 工作区 中打开。'],
+    ['⌘⏎ Sends immediately', '⌘⏎ 立即发送'],
+    ['⌥⏎ Queues after the turn', '⌥⏎ 当前轮次结束后排队发送'],
+    ['⌥⏎ On empty prompt, sends next in queue', '⌥⏎ 输入框为空时发送队列中的下一条'],
+    ['Ctrl+Enter Sends immediately', 'Ctrl+Enter 立即发送'],
+    ['Enter Queues after the turn', 'Enter 当前轮次结束后排队发送'],
+    ['Alt+Enter On empty prompt, sends next in queue', 'Alt+Enter 输入框为空时发送队列中的下一条']
+  ];
+
+  const dynamicNodes = dynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  // Scoped containers
+  const updateConfirmBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['update-confirm-modal-confirm'] });
+  const updateConfirmNode = { nodeType: 3, nodeValue: 'Update', parentElement: updateConfirmBtn };
+
+  const rewindContainer = mkEl({ tagName: 'DIV', closestMatchers: ['rewind-request-step'] });
+  const rewindBubble = mkEl({
+    tagName: 'DIV',
+    parentElement: rewindContainer,
+    closestMatchers: [(sel) => sel.includes('agy-user-bubble') && !sel.includes('rewind-request-step')]
+  });
+  const rewindLabelSpan = mkEl({ tagName: 'SPAN', parentElement: rewindBubble });
+  const rewindLabelBefore = { nodeType: 3, nodeValue: 'Rewind to before', parentElement: rewindLabelSpan };
+  const rewindLabelBare = { nodeType: 3, nodeValue: 'Rewind', parentElement: rewindLabelSpan };
+  const rewindPromptSpan = mkEl({
+    tagName: 'SPAN',
+    parentElement: rewindBubble,
+    textContent: 'Settings',
+    attrs: { title: 'Settings' }
+  });
+  const rewindPromptSettings = { nodeType: 3, nodeValue: 'Settings', parentElement: rewindPromptSpan };
+  const rewindPromptDynamic = { nodeType: 3, nodeValue: 'Worked for 5s', parentElement: rewindPromptSpan };
+  const rewindPromptRewindSpan = mkEl({
+    tagName: 'SPAN',
+    parentElement: rewindBubble,
+    textContent: 'Rewind',
+    attrs: { title: 'Rewind' }
+  });
+  const rewindPromptRewind = { nodeType: 3, nodeValue: 'Rewind', parentElement: rewindPromptRewindSpan };
+
+  const imageDiffEl = mkEl({ tagName: 'DIV', closestMatchers: ['image-diff-view'] });
+  const diffBeforeNode = { nodeType: 3, nodeValue: 'Before', parentElement: imageDiffEl };
+  const diffAfterNode = { nodeType: 3, nodeValue: 'After', parentElement: imageDiffEl };
+
+  const invitesPopoverEl = mkEl({ tagName: 'DIV', closestMatchers: ['project-invites-popover'] });
+  const inviteAdminNode = { nodeType: 3, nodeValue: 'Admin', parentElement: invitesPopoverEl };
+  const inviteMemberNode = { nodeType: 3, nodeValue: 'Member', parentElement: invitesPopoverEl };
+  const inviteAcceptNode = { nodeType: 3, nodeValue: 'Accept', parentElement: invitesPopoverEl };
+  const inviteDeclineNode = { nodeType: 3, nodeValue: 'Decline', parentElement: invitesPopoverEl };
+
+  const artifactReviewTrigger = mkEl({ tagName: 'BUTTON', closestMatchers: ['artifact-review-trigger'] });
+  const artifactReviewTriggerNode = { nodeType: 3, nodeValue: 'Review', parentElement: artifactReviewTrigger };
+  const defaultReviewNode = { nodeType: 3, nodeValue: 'Review', parentElement: mkEl() };
+
+  const modeRowEl = mkEl({ tagName: 'DIV', closestMatchers: ['model-selector-mode-row'] });
+  const modeThinkingNode = { nodeType: 3, nodeValue: 'Thinking', parentElement: modeRowEl };
+  const defaultThinkingNode = { nodeType: 3, nodeValue: 'Thinking', parentElement: mkEl() };
+
+  const previewSwitchBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['preview-banner-switch-to-workspace'] });
+  const previewOpenWsNode = { nodeType: 3, nodeValue: 'Open in Workspace', parentElement: previewSwitchBtn };
+
+  // React split text nodes inside artifact-review-popup
+  const artifactPopup = mkEl({ tagName: 'DIV', closestMatchers: ['artifact-review-popup'] });
+  const splitSubmitH2 = mkEl({ tagName: 'H2', parentElement: artifactPopup, textContent: 'Submit comments' });
+  const splitSubmitBase = { nodeType: 3, nodeValue: 'Submit comment', parentElement: splitSubmitH2 };
+  const splitSubmitPlural = { nodeType: 3, nodeValue: 's', parentElement: splitSubmitH2 };
+  const splitReviewSpan = mkEl({ tagName: 'SPAN', parentElement: artifactPopup, textContent: 'Review 3 comments' });
+  const splitReviewLead = { nodeType: 3, nodeValue: 'Review ', parentElement: splitReviewSpan };
+  const splitReviewCount = { nodeType: 3, nodeValue: '3', parentElement: splitReviewSpan };
+  const splitReviewNoun = { nodeType: 3, nodeValue: ' comment', parentElement: splitReviewSpan };
+  const splitReviewPlural = { nodeType: 3, nodeValue: 's', parentElement: splitReviewSpan };
+
+  // Attributes on 2.40.0 triggers
+  const modePillBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: {
+      'aria-label': 'Change Fast model, currently Gemini 4 Neon. Your quota for this model is running low.'
+    }
+  });
+  const modeBackBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Back to modes, choose model for Fast' }
+  });
+  const invitesTriggerBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': '2 invites, review project invitations' }
+  });
+  const inviteDeclineBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Decline invitation to Team Alpha' }
+  });
+
+  const preservedInputs = ['Update', 'Rewind', 'Before', 'After', 'Admin', 'Member', 'Accept', 'Decline', 'Open in Workspace', 's'];
+  const preservedNodes = preservedInputs.map((input) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  const h = runI18nHarness({
+    nodes: [
+      ...dynamicNodes,
+      updateConfirmNode,
+      rewindLabelBefore,
+      rewindLabelBare,
+      rewindPromptSettings,
+      rewindPromptDynamic,
+      rewindPromptRewind,
+      diffBeforeNode,
+      diffAfterNode,
+      inviteAdminNode,
+      inviteMemberNode,
+      inviteAcceptNode,
+      inviteDeclineNode,
+      artifactReviewTriggerNode,
+      defaultReviewNode,
+      modeThinkingNode,
+      defaultThinkingNode,
+      previewOpenWsNode,
+      splitSubmitBase,
+      splitSubmitPlural,
+      splitReviewLead,
+      splitReviewCount,
+      splitReviewNoun,
+      splitReviewPlural,
+      ...preservedNodes
+    ],
+    attrEls: [modePillBtn, modeBackBtn, invitesTriggerBtn, inviteDeclineBtn, rewindPromptSpan, rewindPromptRewindSpan]
+  });
+  try {
+    for (let i = 0; i < dynamicCases.length; i++) {
+      assert.equal(
+        dynamicNodes[i].nodeValue,
+        dynamicCases[i][1],
+        `2.40.0 dynamic mismatch for ${JSON.stringify(dynamicCases[i][0])}`
+      );
+    }
+    assert.equal(updateConfirmNode.nodeValue, '更新');
+    assert.equal(rewindLabelBefore.nodeValue, '回退至此之前');
+    assert.equal(rewindLabelBare.nodeValue, '回退');
+    assert.equal(rewindPromptSettings.nodeValue, 'Settings', 'User prompt inside rewind-request-step must stay untranslated');
+    assert.equal(rewindPromptDynamic.nodeValue, 'Worked for 5s', 'Dynamic-like user prompt inside rewind-request-step must stay untranslated');
+    assert.equal(rewindPromptRewind.nodeValue, 'Rewind', 'User prompt span with title inside rewind-request-step must stay untranslated');
+    assert.equal(rewindPromptSpan.getAttribute('title'), 'Settings', 'User prompt title attribute inside rewind-request-step must stay untranslated');
+    assert.equal(rewindPromptRewindSpan.getAttribute('title'), 'Rewind');
+
+    assert.equal(diffBeforeNode.nodeValue, '修改前');
+    assert.equal(diffAfterNode.nodeValue, '修改后');
+    assert.equal(inviteAdminNode.nodeValue, '管理员');
+    assert.equal(inviteMemberNode.nodeValue, '成员');
+    assert.equal(inviteAcceptNode.nodeValue, '接受');
+    assert.equal(inviteDeclineNode.nodeValue, '拒绝');
+    assert.equal(artifactReviewTriggerNode.nodeValue, '审阅');
+    assert.equal(defaultReviewNode.nodeValue, '代码审查');
+    assert.equal(modeThinkingNode.nodeValue, '思考');
+    assert.equal(defaultThinkingNode.nodeValue, '正在思考');
+    assert.equal(previewOpenWsNode.nodeValue, '在 工作区 中打开');
+
+    assert.equal(splitSubmitBase.nodeValue + splitSubmitPlural.nodeValue, '提交评论');
+    assert.equal(
+      splitReviewLead.nodeValue + splitReviewCount.nodeValue + splitReviewNoun.nodeValue + splitReviewPlural.nodeValue,
+      '查看 3 条评论'
+    );
+
+    assert.equal(
+      modePillBtn.getAttribute('aria-label'),
+      '更改 快速 模型，当前：Gemini 4 Neon（该模型的可用配额即将耗尽）'
+    );
+    assert.equal(modeBackBtn.getAttribute('aria-label'), '返回模式列表，为 快速 选择模型');
+    assert.equal(invitesTriggerBtn.getAttribute('aria-label'), '2 个邀请，查看项目邀请');
+    assert.equal(inviteDeclineBtn.getAttribute('aria-label'), '拒绝对 Team Alpha 的邀请');
+
+    for (let i = 0; i < preservedInputs.length; i++) {
+      assert.equal(
+        preservedNodes[i].nodeValue,
+        preservedInputs[i],
+        `Unscoped 2.40.0 word must stay untranslated: ${preservedInputs[i]}`
+      );
+    }
+
+    h.reinject({ enabled: false });
+    assert.equal(splitSubmitBase.nodeValue, 'Submit comment');
+    assert.equal(splitSubmitPlural.nodeValue, 's', 'Empty-translated plural "s" node must restore on ENABLED: false');
+    assert.equal(splitReviewPlural.nodeValue, 's');
   } finally {
     h.cleanup();
   }
