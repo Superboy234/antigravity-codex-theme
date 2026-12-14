@@ -29,8 +29,8 @@
       "bytes": 29018
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "ed4d1ae76fb308b0ee22c678d51976ea9d44e6a940259810cce2da5a42a73684",
-      "bytes": 59965
+      "sha256": "ba40305ee6c204275afc7cde89825bd54b3f684eed0d2b93b518239d8b887fc2",
+      "bytes": 61893
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",

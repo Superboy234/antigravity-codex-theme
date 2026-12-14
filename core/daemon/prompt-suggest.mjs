@@ -560,6 +560,26 @@ function extractFirstUserPrompt(payload) {
     .find((chunk) => chunk.trim())?.trim() || '';
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+const MAX_WAL_TEMP_COPY_BYTES = 16 * 1024 * 1024;
+
+function readSqliteHeaderInfo(dbPath, fsImpl) {
+  let fd;
+  try {
+    fd = fsImpl.openSync(dbPath, 'r');
+    const buf = Buffer.alloc(20);
+    const bytesRead = fsImpl.readSync(fd, buf, 0, 20, 0);
+    if (bytesRead < 20 || !buf.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)) {
+      return { valid: false, isWal: false };
+    }
+    return { valid: true, isWal: buf[18] === 2 || buf[19] === 2 };
+  } finally {
+    if (fd !== undefined) {
+      try { fsImpl.closeSync(fd); } catch {}
+    }
+  }
+}
+
 export async function cleanOrphanedPromptSuggestDbs({
   conversationsDir,
   getDatabaseSync,
@@ -606,6 +626,43 @@ export async function cleanOrphanedPromptSuggestDbs({
     return latestDb;
   }
 
+  let uriImmutableSupported = true;
+
+  function openReadOnlyDb(dbPath, dbStat, walStat) {
+    const header = readSqliteHeaderInfo(dbPath, fsImpl);
+    if (!header.valid) return null;
+
+    // Rollback-journal DBs and WAL DBs with an active non-empty -wal can be opened directly by path.
+    if (!header.isWal || (walStat && walStat.size > 0)) {
+      return { db: new DatabaseSync(dbPath, { readOnly: true }), tempDir: '' };
+    }
+
+    // Cleanly closed WAL-mode DBs have no -wal (or 0-byte -wal); plain readOnly open would create a
+    // fresh 0-byte -wal with mtime=now, tripping the recency guard and littering sidecars on ordinary DBs.
+    // Prefer SQLite URI ?immutable=1 (Node >= 22.15), falling back to a temp copy on Node 22.13–22.14.
+    if (uriImmutableSupported) {
+      try {
+        return {
+          db: new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true }),
+          tempDir: ''
+        };
+      } catch {
+        uriImmutableSupported = false;
+      }
+    }
+
+    if (dbStat.size > MAX_WAL_TEMP_COPY_BYTES) return null;
+    const tempDir = fsImpl.mkdtempSync(path.join(os.tmpdir(), 'ag-orphan-check-'));
+    const tempDbPath = path.join(tempDir, 'check.db');
+    try {
+      fsImpl.copyFileSync(dbPath, tempDbPath);
+      return { db: new DatabaseSync(tempDbPath, { readOnly: true }), tempDir };
+    } catch (err) {
+      try { fsImpl.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      throw err;
+    }
+  }
+
   function inspectCandidate(dbPath, cid) {
     if (excluded.has(cid.toLowerCase())) return null;
     const walPath = `${dbPath}-wal`;
@@ -614,19 +671,19 @@ export async function cleanOrphanedPromptSuggestDbs({
     if (!dbStat?.isFile() || dbStat.mtimeMs > cutoff ||
       (walStat && (!walStat.isFile() || walStat.mtimeMs > cutoff))) return null;
 
-    // Cleanly closed WAL-mode DBs have no -wal (or 0-byte -wal); plain readOnly open would create a
-    // fresh 0-byte -wal with mtime=now, tripping the recency guard and littering sidecars on ordinary DBs.
-    const openTarget =
-      !walStat || walStat.size === 0 ? `${pathToFileURL(dbPath).href}?immutable=1` : dbPath;
-    const db = new DatabaseSync(openTarget, { readOnly: true });
+    const handle = openReadOnlyDb(dbPath, dbStat, walStat);
+    if (!handle) return null;
     let row;
     try {
       // Apply the size limit after selecting the first user step.
-      row = db.prepare(
+      row = handle.db.prepare(
         'SELECT step_payload FROM (SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx ASC LIMIT 1) WHERE length(step_payload) <= 65536'
       ).get();
     } finally {
-      db.close();
+      handle.db.close();
+      if (handle.tempDir) {
+        try { fsImpl.rmSync(handle.tempDir, { recursive: true, force: true }); } catch {}
+      }
     }
     if (!ORPHAN_PROMPT_SUGGEST_HEADER_RE.test(extractFirstUserPrompt(row?.step_payload))) return null;
     return { cid, dbPath, walPath, ino: dbStat.ino };

@@ -212,6 +212,30 @@ test('startup cleanup cleans cleanly-closed WAL-mode orphan DBs without creating
   assert.equal(fs.existsSync(walOrdinary), true);
   assert.equal(fs.existsSync(`${walOrdinary}-wal`), false, 'scanning ordinary WAL DB must not leave a 0-byte -wal sidecar');
   assert.equal(fs.existsSync(`${walOrdinary}-shm`), false, 'scanning ordinary WAL DB must not leave a -shm sidecar');
+
+  // Simulate Node 22.13–22.14 where node:sqlite does not enable SQLITE_OPEN_URI (file://...?immutable=1 throws).
+  class NoUriDatabaseSync extends DatabaseSync {
+    constructor(location, options) {
+      if (String(location).startsWith('file:')) {
+        throw new Error('unable to open database file');
+      }
+      super(location, options);
+    }
+  }
+  const rollbackOrphan = writeDb(UUID_C);
+  const walOrphan2 = writeDb(UUID_A, undefined, { wal: true, walCheckpointed: true });
+  const expectedFallbackBytes = fs.statSync(rollbackOrphan).size + fs.statSync(walOrphan2).size;
+  const fallbackRes = await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => NoUriDatabaseSync,
+    now
+  });
+  assert.deepEqual(fallbackRes, { scanned: 3, cleaned: 2, bytesReclaimed: expectedFallbackBytes, skipped: 1 });
+  assert.equal(fs.existsSync(rollbackOrphan), false);
+  assert.equal(fs.existsSync(walOrphan2), false);
+  assert.equal(fs.existsSync(walOrdinary), true);
+  assert.equal(fs.existsSync(`${walOrdinary}-wal`), false, 'Node 22.14 fallback must not leave a 0-byte -wal sidecar');
+  assert.equal(fs.existsSync(`${walOrdinary}-shm`), false, 'Node 22.14 fallback must not leave a -shm sidecar');
 });
 
 test('engine schedules startup cleanup once, uses agy CLI clean when available, and protects a live worker conversation', async (t) => {
