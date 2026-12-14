@@ -5,8 +5,8 @@
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
     "daemon.mjs": {
-      "sha256": "df00c06882546d2e91bc91ba6782aec2519a2d231892a6c1352599b79b70b09b",
-      "bytes": 6037
+      "sha256": "4f0a8bbee879e578ea10f08ded3b22dab9d8da11f748686f59993491a8fbf322",
+      "bytes": 6259
     },
     "daemon/activity-previews.mjs": {
       "sha256": "f05aed969209418b42c72b8e8ddebb9006b4376f3e358192df613719a1285e30",
@@ -29,8 +29,8 @@
       "bytes": 29018
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "77411b074d20b07c2d0e43f0310c33cd9cab4fc54123221f80935dac840e362e",
-      "bytes": 51469
+      "sha256": "ca871d3f9a41542de5986ba6450dfb90fe195ef80ffce6eb6655383a1f364945",
+      "bytes": 56904
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",

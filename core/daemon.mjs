@@ -47,7 +47,7 @@ const isCancelText = protoMod?.isCancelText || null;
 const readRecentLsRetryInfo = lsLogMod?.readRecentLsRetryInfo || null;
 
 let DatabaseSync = null;
-if (sqliteMetricsMod || activityPreviewsMod || usageAnalyticsMod) {
+if (sqliteMetricsMod || activityPreviewsMod || usageAnalyticsMod || promptSuggestMod) {
   try {
     const sqliteMod = await import('node:sqlite').catch(() => null);
     if (sqliteMod && typeof sqliteMod.DatabaseSync === 'function') {
@@ -76,6 +76,10 @@ const metricsReader = sqliteMetricsMod
 const promptSuggester = promptSuggestMod
   ? promptSuggestMod.createPromptSuggestionEngine({
       getConfig: () => bundleCtrl.getState().activeConfig,
+      getConversationsDirs: () => [...new Set(
+        bundleCtrl.getState().activeConfig.endpoints.map((ep) => ep.conversationsDir).filter(Boolean)
+      )],
+      getDatabaseSync: () => DatabaseSync,
       runOnce: cliOpts.runOnce
     })
   : null;

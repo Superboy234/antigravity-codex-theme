@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { parseProto } from './protobuf.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +25,7 @@ const MODELS_FETCH_TIMEOUT_MS = 12000;
 const CACHE_LIMIT = 100;
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const SAFE_CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORPHAN_PROMPT_SUGGEST_HEADER_RE = /^你是一个(?:无状态的)?聊天输入框(?:的)?「下一句(?:提示词|用户消息)预测器」/;
 
 export const PROMPT_SUGGEST_AGY_SETTINGS = Object.freeze({
   agentMode: '',
@@ -544,6 +546,107 @@ export function cleanAgyConversation(
   return true;
 }
 
+function extractFirstUserPrompt(payload) {
+  if (!(payload instanceof Uint8Array)) return '';
+  const user = parseProto(payload).get(19);
+  const text = user instanceof Uint8Array ? parseProto(user).get(2) : undefined;
+  if (text instanceof Uint8Array) return Buffer.from(text).toString('utf8').trim();
+
+  // Older payloads can wrap the user text differently. Use the first text chunk.
+  return Buffer.from(user instanceof Uint8Array ? user : payload)
+    .toString('utf8')
+    .split(/[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]+/u)
+    .find((chunk) => chunk.trim())?.trim() || '';
+}
+
+export function cleanOrphanedPromptSuggestDbs({
+  conversationsDir,
+  getDatabaseSync,
+  excludeIds,
+  minAgeMs = 60_000,
+  maxScan = 500,
+  now = () => Date.now(),
+  fsImpl = fs
+} = {}) {
+  const result = { scanned: 0, cleaned: 0, bytesReclaimed: 0, skipped: 0 };
+  if (!conversationsDir || !fsImpl.existsSync(conversationsDir) || maxScan <= 0) return result;
+
+  let dir;
+  let DatabaseSync;
+  try {
+    DatabaseSync = getDatabaseSync?.();
+    if (!DatabaseSync) return result;
+    dir = fsImpl.opendirSync(conversationsDir);
+  } catch {
+    return result;
+  }
+
+  const excluded = new Set(Array.from(excludeIds || [], (cid) => cid.toLowerCase()));
+  const cutoff = now() - minAgeMs;
+  const stat = (file) => fsImpl.lstatSync(file, { throwIfNoEntry: false });
+
+  function cleanDb(dbPath, cid) {
+    if (excluded.has(cid.toLowerCase())) return false;
+    const walPath = `${dbPath}-wal`;
+    const dbStat = stat(dbPath);
+    const walStat = stat(walPath);
+    if (!dbStat?.isFile() || dbStat.mtimeMs > cutoff ||
+      (walStat && (!walStat.isFile() || walStat.mtimeMs > cutoff))) return false;
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    let row;
+    try {
+      // Apply the size limit after selecting the first user step.
+      row = db.prepare(
+        'SELECT step_payload FROM (SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx ASC LIMIT 1) WHERE length(step_payload) <= 65536'
+      ).get();
+    } finally {
+      db.close();
+    }
+    if (!ORPHAN_PROMPT_SUGGEST_HEADER_RE.test(extractFirstUserPrompt(row?.step_payload))) return false;
+
+    const latestDb = stat(dbPath);
+    const latestWal = stat(walPath);
+    if (!latestDb?.isFile() || latestDb.ino !== dbStat.ino || latestDb.mtimeMs > cutoff ||
+      (latestWal && (!latestWal.isFile() || latestWal.mtimeMs > cutoff))) return false;
+    fsImpl.rmSync(dbPath, { force: true });
+    result.bytesReclaimed += latestDb.size;
+    for (const file of [walPath, `${dbPath}-shm`]) {
+      try {
+        const sidecar = stat(file);
+        if (!sidecar?.isFile()) continue;
+        fsImpl.rmSync(file, { force: true });
+        result.bytesReclaimed += sidecar.size;
+      } catch {}
+    }
+    return true;
+  }
+
+  try {
+    // Bound directory reads too, allowing for two SQLite sidecars per DB.
+    for (let i = 0; i < maxScan * 3 && result.scanned < maxScan; i += 1) {
+      const entry = dir.readSync();
+      if (!entry) break;
+      if (!entry.isFile() || entry.name.slice(-3).toLowerCase() !== '.db') continue;
+      const cid = entry.name.slice(0, -3);
+      if (cid.length !== 36 || !SAFE_CONVERSATION_ID_RE.test(cid)) continue;
+      result.scanned += 1;
+      try {
+        if (cleanDb(path.join(conversationsDir, entry.name), cid)) {
+          result.cleaned += 1;
+          continue;
+        }
+      } catch {}
+      result.skipped += 1;
+    }
+  } catch {
+    // A directory read can fail if it disappears during the sweep.
+  } finally {
+    try { dir.closeSync(); } catch {}
+  }
+  return result;
+}
+
 function extractExplicitEffortFromModelId(modelId) {
   const m = String(modelId || '').trim().toLowerCase().match(/-(low|medium|high|xhigh|max)$/);
   return m ? m[1] : '';
@@ -560,6 +663,10 @@ export function createPromptSuggestionEngine({
   processKillImpl = null,
   winTreeKillImpl = null,
   cleanConversationImpl = null,
+  getConversationsDirs,
+  getDatabaseSync,
+  orphanCleanupDelayMs = 1500,
+  orphanMinAgeMs = 60_000,
   stopKillTimeoutMs = STOP_KILL_TIMEOUT_MS,
   restartGraceMs = RESTART_GRACE_MS,
   turnTimeoutMs = TURN_TIMEOUT_MS,
@@ -592,6 +699,9 @@ export function createPromptSuggestionEngine({
   let pendingStartDelayMs = null;
   let restartTimer = null;
   let idleTimer = null;
+  let orphanSweepScheduled = false;
+  let orphanSweepDone = false;
+  let orphanSweepTimer = null;
   let modelsCache = null;
   let modelsCacheAt = 0;
   let modelsInFlight = null;
@@ -660,6 +770,44 @@ export function createPromptSuggestionEngine({
     if (runOnce) return false;
     const cfg = typeof getConfig === 'function' ? getConfig() : null;
     return Boolean(cfg && cfg.enabled !== false && cfg.modules && cfg.modules.promptSuggestions);
+  }
+
+  function clearOrphanSweepTimer() {
+    clearTimeout(orphanSweepTimer);
+    orphanSweepTimer = null;
+    orphanSweepScheduled = false;
+  }
+
+  function scheduleOrphanSweep() {
+    if (orphanSweepScheduled || orphanSweepDone || typeof getConversationsDirs !== 'function') return;
+    orphanSweepScheduled = true;
+    const timer = setTimeout(async () => {
+      try {
+        const DatabaseSync = typeof getDatabaseSync === 'function'
+          ? getDatabaseSync()
+          : (await import('node:sqlite').catch(() => null))?.DatabaseSync;
+        if (orphanSweepTimer !== timer || !isEnabled()) return;
+        orphanSweepDone = true;
+        if (!DatabaseSync) return;
+        const excludeIds = new Set([proc, ...stoppingProcs].map((child) => childConversationIds.get(child)));
+        excludeIds.delete(undefined);
+        for (const conversationsDir of new Set(getConversationsDirs())) {
+          cleanOrphanedPromptSuggestDbs({
+            conversationsDir,
+            getDatabaseSync: () => DatabaseSync,
+            excludeIds,
+            minAgeMs: orphanMinAgeMs,
+            now
+          });
+        }
+      } catch {
+        // Startup cleanup is best effort.
+      } finally {
+        if (orphanSweepTimer === timer) clearOrphanSweepTimer();
+      }
+    }, orphanCleanupDelayMs);
+    orphanSweepTimer = timer;
+    timer.unref?.();
   }
 
   function getTargetModel() {
@@ -954,6 +1102,7 @@ export function createPromptSuggestionEngine({
       scheduleStart(delay);
     }
     if (terminateAll) {
+      clearOrphanSweepTimer();
       for (const lingering of [...stoppingProcs]) {
         if (lingering === old) continue;
         try { lingering.stdin?.end?.(); } catch {}
@@ -1091,6 +1240,7 @@ export function createPromptSuggestionEngine({
 
   function ensureStarted({ refreshBin = false, resetError = false } = {}) {
     if (!isEnabled()) return false;
+    scheduleOrphanSweep();
     const model = getTargetModel();
     if (resetError || refreshBin || (blockedModel && blockedModel !== model)) {
       clearWorkerError();
@@ -1373,10 +1523,12 @@ export function createPromptSuggestionEngine({
 
   function syncState({ refreshBin = false, resetError = false, eagerStart } = {}) {
     if (!isEnabled()) {
+      clearOrphanSweepTimer();
       clearWorkerError();
       stop();
       return;
     }
+    scheduleOrphanSweep();
     const model = getTargetModel();
     if (resetError || refreshBin || (blockedModel && blockedModel !== model)) {
       clearWorkerError();

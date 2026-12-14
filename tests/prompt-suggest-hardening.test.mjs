@@ -11,6 +11,7 @@ import {
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
   buildPromptSuggestionPrompt,
   cleanAgyConversation,
+  cleanOrphanedPromptSuggestDbs,
   cleanPromptSuggestionText,
   createPromptSuggestionEngine,
   isTransientStartupNetworkError
@@ -27,6 +28,185 @@ import {
 const UUID_A = '12d18da9-1e97-4b6a-b2d0-ee99996f225d';
 const UUID_B = '7b026256-a585-4f15-96f9-ef0550431ed4';
 const UUID_C = 'b5771a1b-4c2e-4f88-9a01-112233445566';
+
+async function orphanDbFixture(t) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const conversationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-orphan-db-'));
+  t.after(() => fs.rmSync(conversationsDir, { recursive: true, force: true }));
+  const now = Date.now();
+  const age = (file, ms = 120_000) => fs.utimesSync(file, new Date(now - ms), new Date(now - ms));
+  const header = PROMPT_SUGGEST_SYSTEM_INSTRUCTION.split('\n')[0];
+  // Fixture strings fit a two-byte protobuf length varint.
+  const field = (tag, bytes) => Buffer.concat([
+    Buffer.from([...tag, ...(bytes.length < 128 ? [bytes.length] : [(bytes.length & 127) | 128, bytes.length >>> 7])]),
+    bytes
+  ]);
+  const userPrompt = (text) => field([0x9a, 0x01], field([0x12], Buffer.from(text)));
+  function writeDb(cid, steps = [[14, userPrompt(header)]], { wal = false } = {}) {
+    const file = path.join(conversationsDir, `${cid}.db`);
+    const source = wal ? `${file}.fixture` : file;
+    const db = new DatabaseSync(source);
+    try {
+      if (wal) db.exec('PRAGMA journal_mode=WAL');
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)');
+      const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?)');
+      steps.forEach(([type, payload], idx) => insert.run(idx, type, payload));
+      if (wal) {
+        // Snapshot before close so SQLite leaves uncheckpointed commits in the WAL.
+        for (const suffix of ['', '-wal', '-shm']) {
+          fs.copyFileSync(`${source}${suffix}`, `${file}${suffix}`);
+          age(`${file}${suffix}`);
+        }
+      }
+    } finally {
+      db.close();
+    }
+    age(file);
+    return file;
+  }
+  return { DatabaseSync, conversationsDir, now: () => now, age, header, userPrompt, writeDb };
+}
+
+test('startup cleanup recognizes current and historical worker headers in the first user step', async (t) => {
+  const { DatabaseSync, conversationsDir, now, header, userPrompt, writeDb } = await orphanDbFixture(t);
+  const current = writeDb(UUID_A);
+  const historical = writeDb(UUID_B.toUpperCase(), [[14, userPrompt('你是一个聊天输入框的「下一句提示词预测器」')]], { wal: true });
+  const fallback = writeDb('11111111-1111-1111-1111-111111111111', [[14, Buffer.from(`\u0000 ${header}`)]]);
+  const ordinary = writeDb(UUID_C, [
+    [15, userPrompt(header)],
+    [14, userPrompt(`Explain what this means: ${header}`)],
+    [14, userPrompt(header)]
+  ]);
+  const oversizedFirst = writeDb('22222222-2222-2222-2222-222222222222', [
+    [14, Buffer.alloc(65537)], [14, userPrompt(header)]
+  ]);
+  const removed = [current, historical, fallback, `${historical}-wal`, `${historical}-shm`];
+  const bytesReclaimed = removed.reduce((total, file) => total + fs.statSync(file).size, 0);
+
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => DatabaseSync, now }), {
+    scanned: 5, cleaned: 3, bytesReclaimed, skipped: 2
+  });
+  for (const file of removed) assert.equal(fs.existsSync(file), false, file);
+  for (const file of [ordinary, oversizedFirst]) assert.equal(fs.existsSync(file), true, file);
+});
+
+test('startup cleanup skips excluded, recent, and unreadable DBs and caps the scan', async (t) => {
+  const { DatabaseSync, conversationsDir, now, age, writeDb } = await orphanDbFixture(t);
+  const excluded = writeDb(UUID_A.toUpperCase());
+  const recent = writeDb(UUID_B);
+  age(recent, 1000);
+  const recentWal = writeDb(UUID_C);
+  fs.writeFileSync(`${recentWal}-wal`, '');
+  age(`${recentWal}-wal`, 1000);
+  const corrupt = path.join(conversationsDir, '11111111-1111-1111-1111-111111111111.db');
+  fs.writeFileSync(corrupt, 'invalid SQLite file');
+  age(corrupt);
+  const opts = { conversationsDir, getDatabaseSync: () => DatabaseSync, excludeIds: new Set([UUID_A]), now };
+  const empty = { scanned: 0, cleaned: 0, bytesReclaimed: 0, skipped: 0 };
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, maxScan: 1 }), { ...empty, scanned: 1, skipped: 1 });
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs(opts), { ...empty, scanned: 4, skipped: 4 });
+  for (const file of [excluded, recent, recentWal, `${recentWal}-wal`, corrupt]) assert.equal(fs.existsSync(file), true, file);
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, getDatabaseSync: () => null }), empty);
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: path.join(conversationsDir, 'missing') }), empty);
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ ...opts, conversationsDir: '' }), empty);
+});
+
+test('startup cleanup closes SQLite before unlink and skips a DB Windows refuses to remove', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  const blocked = writeDb(UUID_A);
+  const other = writeDb(UUID_B);
+  const size = fs.statSync(other).size;
+  let open = false;
+  class ObservedDb {
+    constructor(...args) {
+      this.db = new DatabaseSync(...args);
+      open = true;
+    }
+    prepare(sql) { return this.db.prepare(sql); }
+    close() {
+      this.db.close();
+      open = false;
+    }
+  }
+  const attempts = [];
+  const fsImpl = { ...fs, rmSync(file, options) {
+    attempts.push([file, open]);
+    if (file === blocked) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    fs.rmSync(file, options);
+  } };
+  assert.deepEqual(cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => ObservedDb, fsImpl, now }), {
+    scanned: 2, cleaned: 1, bytesReclaimed: size, skipped: 1
+  });
+  assert.deepEqual(attempts.sort(), [[blocked, false], [other, false]].sort());
+  assert.equal(fs.existsSync(blocked), true);
+  assert.equal(fs.existsSync(other), false);
+});
+
+test('engine schedules startup cleanup once and protects a live worker conversation', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const active = writeDb(UUID_A);
+  const orphan = writeDb(UUID_B);
+  const openDir = t.mock.method(fs, 'opendirSync');
+  let dirReads = 0;
+  let worker;
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => '/usr/local/bin/agy',
+    spawnImpl: (...args) => (worker = createMockChild(...args)),
+    getConversationsDirs: () => { dirReads += 1; return [conversationsDir, conversationsDir]; },
+    getDatabaseSync: () => DatabaseSync,
+    orphanCleanupDelayMs: 20,
+    now
+  });
+  t.after(() => {
+    engine.stop({ terminateAll: true });
+    worker?.finishExit(0, 'SIGTERM');
+  });
+  engine.syncState();
+  assert.equal(engine.warmup(), true);
+  warmWorker(worker, UUID_A);
+  t.mock.timers.tick(19);
+  assert.equal(fs.existsSync(orphan), true);
+  t.mock.timers.tick(1);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.existsSync(active), true);
+  const later = writeDb(UUID_C);
+  engine.syncState();
+  t.mock.timers.tick(20);
+  assert.equal(dirReads, 1);
+  assert.equal(openDir.mock.callCount(), 1);
+  assert.equal(fs.existsSync(later), true);
+});
+
+test('engine cancels pending startup cleanup on disable and full stop', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const orphan = writeDb(UUID_A);
+  const modules = { promptSuggestions: true };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({ enabled: true, modules }),
+    getConversationsDirs: () => [conversationsDir],
+    getDatabaseSync: () => DatabaseSync,
+    orphanCleanupDelayMs: 20,
+    now
+  });
+  engine.syncState();
+  modules.promptSuggestions = false;
+  engine.syncState();
+  modules.promptSuggestions = true;
+  t.mock.timers.tick(20);
+  assert.equal(fs.existsSync(orphan), true);
+
+  engine.syncState();
+  engine.stop({ terminateAll: true });
+  t.mock.timers.tick(20);
+  assert.equal(fs.existsSync(orphan), true);
+
+  engine.syncState();
+  t.mock.timers.tick(20);
+  assert.equal(fs.existsSync(orphan), false);
+});
 
 test('spawns agy with locked-down inline --settings JSON and classifies older CLI rejections without dropping policy', () => {
   let fakeNow = 10000;
