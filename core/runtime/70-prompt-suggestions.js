@@ -100,7 +100,11 @@
 
       let disposed = false;
       let reqSeq = 0;
-      let isComposing = false;
+      const composingEditors = new Set();
+      let imeKey229Editor = null;
+      let globalComposingFallback = false;
+      let globalImeKey229Fallback = false;
+      let imeKey229RafId = null;
       let isAccepting = false;
       let scanTimer = null;
       let scanFirstScheduledAt = 0;
@@ -412,6 +416,13 @@
         const activeEditors = new Set();
         for (let i = 0; i < panes.length; i++) {
           activeEditors.add(panes[i].editor);
+        }
+        for (const editor of composingEditors) {
+          if (!activeEditors.has(editor)) composingEditors.delete(editor);
+        }
+        if (imeKey229Editor && !activeEditors.has(imeKey229Editor)) {
+          cancelImeKey229Raf();
+          imeKey229Editor = null;
         }
         for (const editor of Array.from(paneStates.keys())) {
           if (!activeEditors.has(editor)) {
@@ -1345,7 +1356,7 @@
             state.currentSuggestion &&
             state.currentFingerprint &&
             !dismissedFingerprints.has(state.currentFingerprint) &&
-            !isComposing &&
+            !isEditorImeComposing(editor) &&
             isEditorEmpty(editor)
           ) {
             if (pane.turn === undefined || pane.generating === undefined) {
@@ -1586,8 +1597,67 @@
         }, effectiveDelay);
       }
 
+      function scheduleImeFrame(callback) {
+        const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+        const rafId = schedule(() => {
+          if (pendingRafs.delete(rafId)) callback();
+        });
+        pendingRafs.add(rafId);
+        return rafId;
+      }
+
+      function cancelImeKey229Raf() {
+        if (imeKey229RafId === null) return;
+        const rafId = imeKey229RafId;
+        imeKey229RafId = null;
+        pendingRafs.delete(rafId);
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+        else clearTimeout(rafId);
+      }
+
+      function resolveEventEditor(e) {
+        const target = e?.target;
+        const element = typeof target?.closest === 'function' ? target : target?.parentElement;
+        const selector = '[data-lexical-editor="true"]';
+        return element?.closest?.(selector) || document.activeElement?.closest?.(selector) || null;
+      }
+
+      function isUnscopedImeEvent(e) {
+        const target = e?.target;
+        const active = document.activeElement;
+        return (!target || target === document || target === document.body || target === window) &&
+          (!active || active === document.body);
+      }
+
+      function isEditorImeComposing(editor) {
+        return Boolean(globalComposingFallback || globalImeKey229Fallback ||
+          (editor && (composingEditors.has(editor) || imeKey229Editor === editor)));
+      }
+
       function onKeyDown(e) {
-        if (disposed || e.isComposing || isComposing) return;
+        if (disposed) return;
+        if (e.keyCode === 229) {
+          const imeEditor = resolveEventEditor(e);
+          if (imeEditor) {
+            if (composingEditors.has(imeEditor) || !paneHasRenderableSuggestion(paneStates.get(imeEditor))) return;
+          } else if (!isUnscopedImeEvent(e) || globalComposingFallback || !hasAnyRenderableSuggestion()) {
+            return;
+          }
+
+          imeKey229Editor = imeEditor;
+          globalImeKey229Fallback = !imeEditor;
+          syncOverlays();
+          cancelImeKey229Raf();
+          if (!imeKey229Editor && !globalImeKey229Fallback) return;
+          imeKey229RafId = scheduleImeFrame(() => {
+            imeKey229RafId = null;
+            imeKey229Editor = null;
+            globalImeKey229Fallback = false;
+            if (!isEditorImeComposing(imeEditor)) syncOverlays();
+          });
+          return;
+        }
+        if (e.isComposing || isEditorImeComposing(resolveEventEditor(e))) return;
 
         const activeEl = document.activeElement;
         const editor =
@@ -1660,13 +1730,35 @@
         }
       }
 
-      function onCompositionStart() {
-        isComposing = true;
+      function onCompositionStart(e) {
+        const imeEditor = resolveEventEditor(e);
+        if (imeEditor) {
+          if (composingEditors.has(imeEditor)) return;
+          composingEditors.add(imeEditor);
+          if (imeKey229Editor === imeEditor) {
+            cancelImeKey229Raf();
+            imeKey229Editor = null;
+          }
+        } else {
+          if (!isUnscopedImeEvent(e) || globalComposingFallback) return;
+          globalComposingFallback = true;
+          if (globalImeKey229Fallback) {
+            cancelImeKey229Raf();
+            globalImeKey229Fallback = false;
+          }
+        }
         syncOverlays();
       }
 
-      function onCompositionEnd() {
-        isComposing = false;
+      function onCompositionEnd(e) {
+        const imeEditor = resolveEventEditor(e);
+        if (imeEditor) {
+          if (!composingEditors.delete(imeEditor)) return;
+        } else {
+          if (!isUnscopedImeEvent(e) || !globalComposingFallback) return;
+          globalComposingFallback = false;
+        }
+        scheduleImeFrame(syncOverlays);
         scheduleTick(60);
       }
 
@@ -1885,6 +1977,11 @@
         disposed = true;
         cancelScheduledTick();
         cancelScheduledFastReconcile();
+        cancelImeKey229Raf();
+        composingEditors.clear();
+        imeKey229Editor = null;
+        globalComposingFallback = false;
+        globalImeKey229Fallback = false;
         for (const rafId of pendingRafs) {
           try {
             if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);

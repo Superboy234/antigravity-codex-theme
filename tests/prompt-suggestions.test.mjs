@@ -1447,6 +1447,119 @@ test('frontend split-screen dual-pane and nested Side Question panes stay strict
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
 
+function showImeTestSuggestions(h, ...panes) {
+  for (const pane of panes) h.body.appendChild(pane.view);
+  h.finishGeneration(...panes);
+  for (const request of h.requests) {
+    h.window.__ag_on_prompt_suggestion(request.reqId, { ok: true, suggestion: `Review ${request.conversationId}` });
+  }
+}
+
+test('IME keyCode 229 hides the active editor suggestion until the next frame or composition end', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'ime-active', userText: 'Update the component', assistantText: 'The component update is complete.'
+  });
+  showImeTestSuggestions(h, pane);
+  pane.editor.focus();
+  const visibleText = () => h.getVisibleOverlayText(pane.host);
+  const key229 = () => h.document.dispatchEvent('keydown', { key: 'Enter', keyCode: 229 });
+  assert.equal(visibleText(), 'Review ime-active');
+
+  assert.equal(key229().defaultPrevented, false);
+  assert.equal(visibleText(), '');
+  key229();
+  assert.equal(h.rafs.size, 1);
+  h.flushRafs();
+  assert.equal(visibleText(), 'Review ime-active');
+
+  key229();
+  h.document.dispatchEvent('compositionstart');
+  h.flushRafs();
+  assert.equal(visibleText(), '');
+  assert.equal(h.document.dispatchEvent('keydown', { key: 'Tab' }).defaultPrevented, false);
+  h.document.dispatchEvent('compositionend');
+  assert.equal(visibleText(), '');
+  h.flushRafs();
+  assert.equal(visibleText(), 'Review ime-active');
+
+  h.document.activeElement = h.body;
+  key229();
+  assert.equal(visibleText(), '');
+  h.document.dispatchEvent('compositionstart');
+  h.flushRafs();
+  assert.equal(visibleText(), '');
+  h.document.dispatchEvent('compositionend');
+  h.flushRafs();
+  assert.equal(visibleText(), 'Review ime-active');
+});
+
+test('IME events in the main pane leave the split-screen side pane suggestion visible', () => {
+  const h = createPromptSuggestionsHarness();
+  const main = h.makePane({
+    cascadeId: 'ime-main', userText: 'Update the main pane', assistantText: 'The main pane update is complete.'
+  });
+  const side = h.makePane({
+    cascadeId: 'ime-side', isSide: true, userText: 'Update the side pane', assistantText: 'The side pane update is complete.'
+  });
+  showImeTestSuggestions(h, main, side);
+  const assertOverlays = (mainText) => {
+    assert.equal(h.getVisibleOverlayText(main.host), mainText);
+    assert.equal(h.getVisibleOverlayText(side.host), 'Review ime-side');
+  };
+  assertOverlays('Review ime-main');
+
+  // The composition target can be inside the main editor even after focus moves to the side pane.
+  side.editor.focus();
+  const target = { parentElement: main.editor };
+  h.document.dispatchEvent('keydown', { keyCode: 229, target });
+  assertOverlays('');
+  h.flushRafs();
+  assertOverlays('Review ime-main');
+
+  h.document.dispatchEvent('compositionstart', { target });
+  assertOverlays('');
+  h.document.dispatchEvent('compositionend', { target });
+  assertOverlays('');
+  h.flushRafs();
+  assertOverlays('Review ime-main');
+});
+
+test('IME events in an unrelated input leave the chat suggestion visible', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'ime-chat', userText: 'Update the chat', assistantText: 'The chat update is complete.'
+  });
+  showImeTestSuggestions(h, pane);
+  const search = h.document.createElement('input');
+  h.body.appendChild(search);
+  const visibleText = () => h.getVisibleOverlayText(pane.host);
+
+  for (const activeElement of [search, h.body]) {
+    h.document.activeElement = activeElement;
+    h.document.dispatchEvent('keydown', { keyCode: 229, target: search });
+    assert.equal(visibleText(), 'Review ime-chat');
+    h.document.dispatchEvent('compositionstart', { target: search });
+    assert.equal(visibleText(), 'Review ime-chat');
+    h.document.dispatchEvent('compositionend', { target: search });
+    assert.equal(h.rafs.size, 0);
+  }
+  search.focus();
+  h.document.dispatchEvent('keydown', { keyCode: 229 });
+  assert.equal(visibleText(), 'Review ime-chat');
+  h.document.dispatchEvent('compositionstart');
+  assert.equal(visibleText(), 'Review ime-chat');
+});
+
+test('all three composer toolbar rules exclude the prompt ghost overlay and its descendants', () => {
+  const css = fs.readFileSync(path.join(ROOT_DIR, 'core', 'styles', '00-base.css'), 'utf8');
+  const rules = [...css.matchAll(/^([^\n]*antigravity[^\n]+) \{\n  (?:color: var\(--ag-composer-(?:top|ctrl)-fg,|font-weight: 500 !important;)/gm)];
+  assert.equal(rules.length, 3);
+  for (const [, selector] of rules) {
+    assert.ok(selector.endsWith(':not(.ag-prompt-ghost-overlay):not(.ag-prompt-ghost-overlay *)'), selector);
+  }
+});
+
 test('frontend cleanup disconnects observers, cancels timers/rAFs, and removes all listeners cleanly (Issue #16)', () => {
   const h = createPromptSuggestionsHarness();
   const pane = h.makePane({
