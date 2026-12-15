@@ -4,15 +4,45 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   NON_HOST_CMD_RE,
   isPidAlive,
   parsePosixEtimeSeconds,
   readPortFromFile,
-  sleepSync,
   stripUtf8Bom
 } from '../shared.mjs';
+
+function defaultExecFileAsync(bin, args, options = {}) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        bin,
+        args,
+        Object.assign({ encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, options),
+        (error, stdout, stderr) => {
+          const status = error ? (typeof error.code === 'number' ? error.code : null) : 0;
+          resolve({
+            status,
+            stdout: typeof stdout === 'string' ? stdout : stdout ? String(stdout) : '',
+            stderr: typeof stderr === 'string' ? stderr : stderr ? String(stderr) : '',
+            error: error || null
+          });
+        }
+      );
+    } catch (error) {
+      resolve({ status: null, stdout: '', stderr: '', error });
+    }
+  });
+}
+
+function defaultSleepAsync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, Math.round(ms));
+    t.unref?.();
+  });
+}
 
 export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
 
@@ -77,32 +107,90 @@ export function isActiveWalForProcess(
   return false;
 }
 
-export function createCdpRelaunchController() {
+export function createCdpRelaunchController(options = {}) {
+  const {
+    platform = process.platform,
+    execFileAsyncImpl = defaultExecFileAsync,
+    spawnImpl = spawn,
+    isPidAliveImpl = isPidAlive,
+    readPortFromFileImpl = readPortFromFile,
+    sleepAsyncImpl = defaultSleepAsync,
+    nowMsImpl = () => Date.now(),
+    guardFile = CDP_RELAUNCH_GUARD_FILE,
+    idleProbeIntervalMs = 5000,
+    transientSkipTtlMs = 4000
+  } = options || {};
+
+  const effectiveIdleIntervalMs =
+    Number.isFinite(idleProbeIntervalMs) && idleProbeIntervalMs >= 0 ? idleProbeIntervalMs : 5000;
+  const effectiveTransientTtlMs =
+    Number.isFinite(transientSkipTtlMs) && transientSkipTtlMs > 0 ? transientSkipTtlMs : 4000;
+
   const ignoredUnflaggedHostPids = new Set();
   const exemptedHostPidByChannel = new Map();
   const knownNonHostPids = new Set();
+  const transientSkipPids = new Map();
   let isCdpRelaunching = false;
+  let probeInFlight = false;
+  let lastIdleProbeAtMs = 0;
 
-  function pruneStalePids() {
+  function pruneStalePids(nowMs = nowMsImpl()) {
     for (const pid of Array.from(ignoredUnflaggedHostPids)) {
-      if (!isPidAlive(pid)) ignoredUnflaggedHostPids.delete(pid);
+      if (!isPidAliveImpl(pid)) ignoredUnflaggedHostPids.delete(pid);
     }
     for (const [ch, pid] of Array.from(exemptedHostPidByChannel.entries())) {
-      if (!isPidAlive(pid)) exemptedHostPidByChannel.delete(ch);
+      if (!isPidAliveImpl(pid)) exemptedHostPidByChannel.delete(ch);
     }
     for (const pid of Array.from(knownNonHostPids)) {
-      if (!isPidAlive(pid)) knownNonHostPids.delete(pid);
+      if (!isPidAliveImpl(pid)) knownNonHostPids.delete(pid);
+    }
+    for (const [pid, expiresAt] of Array.from(transientSkipPids.entries())) {
+      if (nowMs >= expiresAt || !isPidAliveImpl(pid)) transientSkipPids.delete(pid);
     }
   }
 
-  function probeRunningHostProcesses(channelMode = 'auto', endpoints = [], reachableChannels = null) {
+  function getChannelsToProbe(channelMode = 'auto', endpoints = [], reachableChannels = null) {
     const allowStable = channelMode !== 'insiders';
     const allowInsiders = channelMode !== 'stable';
     const isChannelReachable = (ch, ep) =>
-      reachableChannels instanceof Set ? reachableChannels.has(ch) : Boolean(ep && readPortFromFile(ep.portFile));
+      reachableChannels instanceof Set ? reachableChannels.has(ch) : Boolean(ep && readPortFromFileImpl(ep.portFile));
 
-    if (process.platform === 'darwin') {
-      const res = spawnSync('ps', ['-axo', 'pid=,etime=,command='], {
+    const stableEp = endpoints.find((ep) => ep.channel === 'stable');
+    const insidersEp = endpoints.find((ep) => ep.channel === 'insiders');
+    const stableExemptPid = exemptedHostPidByChannel.get('stable');
+    const insidersExemptPid = exemptedHostPidByChannel.get('insiders');
+
+    const channels = new Set();
+    if (
+      allowStable &&
+      (!stableEp || stableEp.channelInstalled !== false) &&
+      !isChannelReachable('stable', stableEp) &&
+      !(stableExemptPid && isPidAliveImpl(stableExemptPid))
+    ) {
+      channels.add('stable');
+    }
+    const insidersEligible =
+      channelMode === 'insiders'
+        ? !insidersEp || insidersEp.channelInstalled !== false
+        : Boolean(insidersEp && insidersEp.channelInstalled);
+    if (
+      allowInsiders &&
+      insidersEligible &&
+      !isChannelReachable('insiders', insidersEp) &&
+      !(insidersExemptPid && isPidAliveImpl(insidersExemptPid))
+    ) {
+      channels.add('insiders');
+    }
+    return channels;
+  }
+
+  async function probeRunningHostProcesses(channelMode = 'auto', endpoints = [], reachableChannels = null) {
+    const channelsToProbe = getChannelsToProbe(channelMode, endpoints, reachableChannels);
+    if (channelsToProbe.size === 0) return [];
+    const nowMs = nowMsImpl();
+
+    if (platform === 'darwin') {
+      const res = await execFileAsyncImpl('ps', ['-axo', 'pid=,etime=,command='], {
         encoding: 'utf8',
         timeout: 2500
       });
@@ -122,7 +210,7 @@ export function createCdpRelaunchController() {
         const appPath = appMatch[1];
         const binName = appMatch[2];
         const ch = /Insiders/i.test(binName) ? 'insiders' : 'stable';
-        if ((ch === 'stable' && !allowStable) || (ch === 'insiders' && !allowInsiders)) continue;
+        if (!channelsToProbe.has(ch)) continue;
         found.push({
           pid,
           channel: ch,
@@ -137,39 +225,30 @@ export function createCdpRelaunchController() {
       return found;
     }
 
-    if (process.platform === 'win32') {
+    if (platform === 'win32') {
       const imageSpecs = [];
-      const stableEp = endpoints.find((ep) => ep.channel === 'stable');
-      const insidersEp = endpoints.find((ep) => ep.channel === 'insiders');
-      const stableExemptPid = exemptedHostPidByChannel.get('stable');
-      const insidersExemptPid = exemptedHostPidByChannel.get('insiders');
-      if (allowStable && !isChannelReachable('stable', stableEp) && !(stableExemptPid && isPidAlive(stableExemptPid))) {
-        imageSpecs.push({ channel: 'stable', img: 'Antigravity.exe' });
-      }
-      if (
-        allowInsiders &&
-        insidersEp &&
-        insidersEp.channelInstalled &&
-        !isChannelReachable('insiders', insidersEp) &&
-        !(insidersExemptPid && isPidAlive(insidersExemptPid))
-      ) {
-        imageSpecs.push({ channel: 'insiders', img: 'Antigravity - Insiders.exe' });
-      }
+      if (channelsToProbe.has('stable')) imageSpecs.push({ channel: 'stable', img: 'Antigravity.exe' });
+      if (channelsToProbe.has('insiders')) imageSpecs.push({ channel: 'insiders', img: 'Antigravity - Insiders.exe' });
       if (imageSpecs.length === 0) return [];
 
       const candidatePids = [];
-      for (const { img } of imageSpecs) {
-        const tl = spawnSync('tasklist', ['/FI', `IMAGENAME eq ${img}`, '/FO', 'CSV', '/NH'], {
-          windowsHide: true,
-          encoding: 'utf8',
-          timeout: 2500
-        });
+      const tasklistResults = await Promise.all(
+        imageSpecs.map(({ img }) =>
+          execFileAsyncImpl('tasklist', ['/FI', `IMAGENAME eq ${img}`, '/FO', 'CSV', '/NH'], {
+            windowsHide: true,
+            encoding: 'utf8',
+            timeout: 2500
+          }).then((tl) => ({ img, tl }))
+        )
+      );
+      for (const { img, tl } of tasklistResults) {
         if (tl.status === 0 && tl.stdout) {
           for (const row of String(tl.stdout).split(/\r?\n/)) {
             const cm = row.trim().match(/^"([^"]+)","(\d+)"/);
             if (cm && cm[1].toLowerCase() === img.toLowerCase()) {
               const p = parseInt(cm[2], 10);
-              if (p > 0 && !ignoredUnflaggedHostPids.has(p) && !knownNonHostPids.has(p)) {
+              const skipUntil = transientSkipPids.get(p) || 0;
+              if (p > 0 && !ignoredUnflaggedHostPids.has(p) && !knownNonHostPids.has(p) && nowMs >= skipUntil) {
                 candidatePids.push(p);
               }
             }
@@ -193,12 +272,15 @@ export function createCdpRelaunchController() {
         `}`,
         `@{ hosts = $hostOut; nonHostPids = $nonHostPids } | ConvertTo-Json -Compress -Depth 4`
       ].join('\n');
-      const cim = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 5000
-      });
-      if (cim.status !== 0 || !cim.stdout || !cim.stdout.trim()) return [];
+      const cim = await execFileAsyncImpl(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+        { windowsHide: true, encoding: 'utf8', timeout: 5000 }
+      );
+      if (cim.status !== 0 || !cim.stdout || !cim.stdout.trim()) {
+        for (const p of candidatePids) transientSkipPids.set(p, nowMs + effectiveTransientTtlMs);
+        return [];
+      }
       let parsedHosts = [];
       try {
         const payload = JSON.parse(stripUtf8Bom(cim.stdout.trim()));
@@ -214,38 +296,46 @@ export function createCdpRelaunchController() {
         const rawHosts = payload?.hosts;
         parsedHosts = Array.isArray(rawHosts) ? rawHosts : rawHosts ? [rawHosts] : [];
       } catch {
+        for (const p of candidatePids) transientSkipPids.set(p, nowMs + effectiveTransientTtlMs);
         return [];
       }
-      return parsedHosts
-        .map((item) => {
-          const ch = /insiders/i.test(item.name || item.exe || '') ? 'insiders' : 'stable';
-          const cmd = String(item.cmd || '');
-          const hasCdpFlag = /--remote-debugging-port(?:=|\s|$)/i.test(cmd);
-          const pidNum = Number(item.pid) || 0;
-          if (hasCdpFlag && pidNum > 0) {
-            knownNonHostPids.add(pidNum);
-          }
-          return {
+      const returnedHostPids = new Set();
+      const matchedHosts = [];
+      for (const item of parsedHosts) {
+        const ch = /insiders/i.test(item.name || item.exe || '') ? 'insiders' : 'stable';
+        const cmd = String(item.cmd || '');
+        const hasCdpFlag = /--remote-debugging-port(?:=|\s|$)/i.test(cmd);
+        const pidNum = Number(item.pid) || 0;
+        const exePath = String(item.exe || '');
+        if (hasCdpFlag && pidNum > 0) {
+          knownNonHostPids.add(pidNum);
+        } else if (pidNum > 0 && (!exePath || !channelsToProbe.has(ch))) {
+          transientSkipPids.set(pidNum, nowMs + effectiveTransientTtlMs);
+        }
+        if (pidNum > 0 && exePath && channelsToProbe.has(ch)) {
+          returnedHostPids.add(pidNum);
+          matchedHosts.push({
             pid: pidNum,
             channel: ch,
             elapsedSec: Number.isFinite(Number(item.elapsedSec)) ? Number(item.elapsedSec) : Infinity,
             appPath: '',
-            exePath: String(item.exe || ''),
+            exePath,
             cmd,
             hasCdpFlag,
             hasUpdatedFlag: /--updated(?:\s|$)/i.test(cmd)
-          };
-        })
-        .filter(
-          (p) =>
-            p.pid > 0 &&
-            p.exePath &&
-            ((p.channel === 'stable' && allowStable) || (p.channel === 'insiders' && allowInsiders))
-        );
+          });
+        }
+      }
+      for (const p of candidatePids) {
+        if (!returnedHostPids.has(p) && !knownNonHostPids.has(p)) {
+          transientSkipPids.set(p, nowMs + effectiveTransientTtlMs);
+        }
+      }
+      return matchedHosts;
     }
 
-    if (process.platform === 'linux') {
-      const res = spawnSync('ps', ['-axo', 'pid=,etime=,command='], {
+    if (platform === 'linux') {
+      const res = await execFileAsyncImpl('ps', ['-axo', 'pid=,etime=,command='], {
         encoding: 'utf8',
         timeout: 2500
       });
@@ -262,7 +352,7 @@ export function createCdpRelaunchController() {
         if (!binMatch) continue;
         const exePath = binMatch[1];
         const ch = /insiders/i.test(exePath) ? 'insiders' : 'stable';
-        if ((ch === 'stable' && !allowStable) || (ch === 'insiders' && !allowInsiders)) continue;
+        if (!channelsToProbe.has(ch)) continue;
         found.push({
           pid,
           channel: ch,
@@ -282,38 +372,36 @@ export function createCdpRelaunchController() {
 
   function markCdpAttached(channel = 'stable') {
     try {
-      const guard = readJsonGuardSafe(CDP_RELAUNCH_GUARD_FILE);
+      const guard = readJsonGuardSafe(guardFile);
       const lastRelaunchAtMs = Number(guard.lastRelaunchAtMs) || 0;
       const lastAttachedAtMs = Number(guard.lastAttachedAtMs) || 0;
       if (lastRelaunchAtMs > 0 && lastAttachedAtMs < lastRelaunchAtMs) {
         const nextGuard = Object.assign({}, guard, {
-          lastAttachedAtMs: Date.now(),
+          lastAttachedAtMs: nowMsImpl(),
           lastAttachedChannel: channel
         });
-        fs.writeFileSync(CDP_RELAUNCH_GUARD_FILE, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
+        fs.writeFileSync(guardFile, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
       }
     } catch {}
   }
 
-  function maybeAutoRelaunchColdStartWithoutCdp({
+  async function runAutoRelaunchProbe({
     activeConfig,
-    safeMode = false,
-    runOnce = false,
     rootDir = '',
-    reachableChannels = null
+    reachableChannels = null,
+    nowMs = nowMsImpl()
   }) {
-    if (
-      safeMode ||
-      runOnce ||
-      isCdpRelaunching ||
-      !activeConfig?.enabled ||
-      activeConfig?.modules?.cdpAutoRelaunch === false
-    ) {
+    pruneStalePids(nowMs);
+    if (getChannelsToProbe(activeConfig.channel, activeConfig.endpoints || [], reachableChannels).size === 0) {
       return false;
     }
+    lastIdleProbeAtMs = nowMs;
 
-    pruneStalePids();
-    const hostProcs = probeRunningHostProcesses(activeConfig.channel, activeConfig.endpoints || [], reachableChannels);
+    const hostProcs = await probeRunningHostProcesses(
+      activeConfig.channel,
+      activeConfig.endpoints || [],
+      reachableChannels
+    );
     if (hostProcs.length === 0) return false;
 
     for (const proc of hostProcs) {
@@ -321,19 +409,21 @@ export function createCdpRelaunchController() {
       const hasActivePort =
         reachableChannels instanceof Set
           ? reachableChannels.has(proc.channel)
-          : Boolean(ep && readPortFromFile(ep.portFile));
+          : Boolean(ep && readPortFromFileImpl(ep.portFile));
       const hasActiveWal =
         !hasActivePort &&
         isActiveWalForProcess(ep?.conversationsDir, {
           windowSec: 15,
-          procElapsedSec: proc.elapsedSec
+          procElapsedSec: proc.elapsedSec,
+          nowMs: nowMsImpl()
         });
-      const guard = readJsonGuardSafe(CDP_RELAUNCH_GUARD_FILE);
+      const guard = readJsonGuardSafe(guardFile);
       const decision = evaluateColdStartDecision({
         proc,
         hasActivePort,
         hasActiveWal,
         guard,
+        nowMs: nowMsImpl(),
         isIgnored: ignoredUnflaggedHostPids.has(proc.pid)
       });
 
@@ -361,24 +451,23 @@ export function createCdpRelaunchController() {
         ignoredUnflaggedHostPids.add(proc.pid);
         const handledPids = Array.isArray(guard.handledPids) ? guard.handledPids.map((n) => Number(n)).filter(Boolean) : [];
         const nextGuard = {
-          lastRelaunchAtMs: Date.now(),
+          lastRelaunchAtMs: nowMsImpl(),
           lastChannel: proc.channel,
           lastOldPid: proc.pid,
           reason: decision.reason,
           handledPids: Array.from(new Set([...handledPids.slice(-15), proc.pid]))
         };
         try {
-          fs.writeFileSync(CDP_RELAUNCH_GUARD_FILE, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
+          fs.writeFileSync(guardFile, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
         } catch {}
 
-        if (process.platform === 'win32') {
+        if (platform === 'win32') {
           const stopPs = [
             `$gp = Get-Process -Id ${proc.pid} -ErrorAction SilentlyContinue`,
             `if ($gp) { [void]$gp.CloseMainWindow(); if (-not $gp.WaitForExit(1800)) { Stop-Process -Id ${proc.pid} -Force -ErrorAction SilentlyContinue } }`
           ].join('; ');
-          spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', stopPs], {
+          await execFileAsyncImpl('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', stopPs], {
             windowsHide: true,
-            stdio: 'ignore',
             timeout: 4500
           });
         } else {
@@ -388,31 +477,30 @@ export function createCdpRelaunchController() {
         }
 
         for (let i = 0; i < 55; i++) {
-          if (!isPidAlive(proc.pid)) break;
-          sleepSync(80);
+          if (!isPidAliveImpl(proc.pid)) break;
+          await sleepAsyncImpl(80);
         }
-        if (isPidAlive(proc.pid) && process.platform !== 'win32') {
+        if (isPidAliveImpl(proc.pid) && platform !== 'win32') {
           try {
             process.kill(proc.pid, 'SIGKILL');
           } catch {}
-          for (let i = 0; i < 15 && isPidAlive(proc.pid); i++) {
-            sleepSync(60);
+          for (let i = 0; i < 15 && isPidAliveImpl(proc.pid); i++) {
+            await sleepAsyncImpl(60);
           }
         }
-        sleepSync(180);
+        await sleepAsyncImpl(180);
 
-        if (process.platform === 'darwin' && proc.appPath) {
-          spawnSync('/usr/bin/open', ['-a', proc.appPath, '--args', '--remote-debugging-port=0'], {
-            stdio: 'ignore',
+        if (platform === 'darwin' && proc.appPath) {
+          await execFileAsyncImpl('/usr/bin/open', ['-a', proc.appPath, '--args', '--remote-debugging-port=0'], {
             timeout: 5000
           });
         } else if (proc.exePath) {
-          const child = spawn(proc.exePath, ['--remote-debugging-port=0'], {
+          const child = spawnImpl(proc.exePath, ['--remote-debugging-port=0'], {
             detached: true,
             stdio: 'ignore',
             windowsHide: false
           });
-          child.unref();
+          child.unref?.();
         }
 
         console.log(
@@ -426,6 +514,44 @@ export function createCdpRelaunchController() {
       }
     }
     return false;
+  }
+
+  async function maybeAutoRelaunchColdStartWithoutCdp({
+    activeConfig,
+    safeMode = false,
+    runOnce = false,
+    rootDir = '',
+    reachableChannels = null,
+    idleWatchersActive = false,
+    forceProbe = false
+  }) {
+    if (
+      safeMode ||
+      runOnce ||
+      isCdpRelaunching ||
+      probeInFlight ||
+      !activeConfig?.enabled ||
+      activeConfig?.modules?.cdpAutoRelaunch === false
+    ) {
+      return false;
+    }
+
+    const nowMs = nowMsImpl();
+    if (
+      idleWatchersActive &&
+      !forceProbe &&
+      lastIdleProbeAtMs > 0 &&
+      nowMs - lastIdleProbeAtMs < effectiveIdleIntervalMs
+    ) {
+      return false;
+    }
+
+    probeInFlight = true;
+    try {
+      return await runAutoRelaunchProbe({ activeConfig, rootDir, reachableChannels, nowMs });
+    } finally {
+      probeInFlight = false;
+    }
   }
 
   return { maybeAutoRelaunchColdStartWithoutCdp, markCdpAttached };

@@ -12,7 +12,11 @@ import {
   parsePosixEtimeSeconds,
   stripUtf8Bom
 } from '../core/shared.mjs';
-import { evaluateColdStartDecision, isActiveWalForProcess } from '../core/daemon/cdp-relaunch.mjs';
+import {
+  evaluateColdStartDecision,
+  isActiveWalForProcess,
+  createCdpRelaunchController
+} from '../core/daemon/cdp-relaunch.mjs';
 import { resolveCdpStatus, inspectLiveWindow } from '../core/installer/env.mjs';
 
 test('parsePosixEtimeSeconds parses SS, MM:SS, HH:MM:SS, and D-HH:MM:SS accurately', () => {
@@ -334,4 +338,126 @@ test('inspectLiveWindow rejects foreign apps occupying fallbackPort and falls th
     foreignServer.close();
     agServer.close();
   }
+});
+
+test('createCdpRelaunchController short-circuits POSIX reachable/exempted channels and guards concurrent probes', async () => {
+  for (const platform of ['darwin', 'linux']) {
+    let psCalls = 0;
+    const alive = new Set([4242]);
+    const psOut =
+      platform === 'darwin'
+        ? '4242 01:30 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n'
+        : '4242 01:30 /usr/bin/antigravity\n';
+    const ctrl = createCdpRelaunchController({
+      platform,
+      isPidAliveImpl: (p) => alive.has(p),
+      readPortFromFileImpl: () => null,
+      execFileAsyncImpl: async (bin) => {
+        if (bin === 'ps') psCalls += 1;
+        return { status: 0, stdout: psOut };
+      }
+    });
+    const cfg = {
+      enabled: true,
+      channel: 'stable',
+      modules: { cdpAutoRelaunch: true },
+      endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+    };
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(['stable']) });
+    assert.equal(psCalls, 0);
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set() });
+    await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set() });
+    assert.equal(psCalls, 1, `${platform} must skip ps while channel PID is exempted`);
+  }
+
+  let releaseProbe;
+  let concurrentCalls = 0;
+  const inflightCtrl = createCdpRelaunchController({
+    platform: 'linux',
+    isPidAliveImpl: () => false,
+    readPortFromFileImpl: () => null,
+    execFileAsyncImpl: () =>
+      new Promise((resolve) => {
+        concurrentCalls += 1;
+        releaseProbe = () => resolve({ status: 0, stdout: '' });
+      })
+  });
+  const cfg = {
+    enabled: true,
+    channel: 'stable',
+    modules: { cdpAutoRelaunch: true },
+    endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+  };
+  const p1 = inflightCtrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set() });
+  assert.equal(await inflightCtrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set() }), false);
+  assert.equal(concurrentCalls, 1);
+  releaseProbe();
+  assert.equal(await p1, false);
+});
+
+test('createCdpRelaunchController uses 5s idle throttle and 4s transient CIM suppression within 12s cold-start window', async () => {
+  let nowMs = 1_700_000_000_000;
+  let tasklistCalls = 0;
+  let cimCalls = 0;
+  let failCim = true;
+  const alive = new Set([7001]);
+
+  const ctrl = createCdpRelaunchController({
+    platform: 'win32',
+    nowMsImpl: () => nowMs,
+    isPidAliveImpl: (p) => alive.has(p),
+    readPortFromFileImpl: () => null,
+    execFileAsyncImpl: async (bin) => {
+      if (bin === 'tasklist') {
+        tasklistCalls += 1;
+        return { status: 0, stdout: '"Antigravity.exe","7001","Console","1","10,000 K"\r\n' };
+      }
+      if (bin === 'powershell') {
+        cimCalls += 1;
+        if (failCim) return { status: 1, stdout: '' };
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            hosts: [{ pid: 7001, name: 'Antigravity.exe', exe: 'C:\\AG\\Antigravity.exe', cmd: 'Antigravity.exe --remote-debugging-port=0', elapsedSec: 5 }],
+            nonHostPids: []
+          })
+        };
+      }
+      return { status: 0, stdout: '' };
+    }
+  });
+  const cfg = {
+    enabled: true,
+    channel: 'stable',
+    modules: { cdpAutoRelaunch: true },
+    endpoints: [{ channel: 'stable', portFile: '', channelInstalled: true, conversationsDir: '' }]
+  };
+
+  // Initial probe hits transient CIM failure -> 7001 suppressed for 4000ms
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(), idleWatchersActive: true });
+  assert.equal(tasklistCalls, 1);
+  assert.equal(cimCalls, 1);
+
+  // At +2500ms: throttled by default 5000ms idleProbeIntervalMs
+  nowMs += 2500;
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(), idleWatchersActive: true });
+  assert.equal(tasklistCalls, 1);
+
+  // forceProbe at +2500ms still respects 4000ms transient CIM suppression
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(), idleWatchersActive: true, forceProbe: true });
+  assert.equal(tasklistCalls, 2);
+  assert.equal(cimCalls, 1);
+
+  // At +5000ms (> 4000ms CIM suppression & >= 5000ms idle interval): retries within 12s cold-start window
+  failCim = false;
+  nowMs += 5000;
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(), idleWatchersActive: true });
+  assert.equal(tasklistCalls, 3);
+  assert.equal(cimCalls, 2);
+
+  // CDP-flagged PID is now cached in knownNonHostPids -> no further PowerShell CIM
+  nowMs += 5000;
+  await ctrl.maybeAutoRelaunchColdStartWithoutCdp({ activeConfig: cfg, reachableChannels: new Set(), idleWatchersActive: true });
+  assert.equal(tasklistCalls, 4);
+  assert.equal(cimCalls, 2);
 });

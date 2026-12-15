@@ -22,12 +22,14 @@ export function readRecentLsRetryInfo(lsLogFile, sinceMs, nowDate = new Date()) 
     const readBytes = Math.min(st.size, 16384);
     const buf = Buffer.allocUnsafe(readBytes);
     const fd = fs.openSync(lsLogFile, 'r');
+    let bytesRead = 0;
     try {
-      fs.readSync(fd, buf, 0, readBytes, st.size - readBytes);
+      bytesRead = fs.readSync(fd, buf, 0, readBytes, st.size - readBytes);
     } finally {
       fs.closeSync(fd);
     }
-    const text = buf.toString('utf8');
+    if (bytesRead <= 0) return null;
+    const text = buf.subarray(0, bytesRead).toString('utf8');
     const lines = text.split('\n');
     const minTs = Math.max(sinceMs > 0 ? sinceMs - 2000 : 0, nowDate.getTime() - 300000);
     for (let i = lines.length - 1; i >= 0; i--) {

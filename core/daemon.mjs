@@ -124,6 +124,8 @@ function scheduleNextSync(overrideDelayMs = null) {
     if (daemonStopping) return;
     try {
       await cdpManager.sync();
+    } catch (err) {
+      console.error('[Daemon] Sync tick error:', err?.message || err);
     } finally {
       scheduleNextSync();
     }
@@ -184,7 +186,11 @@ export async function startDaemon() {
     `[Antigravity Codex Daemon] Started (${cachedPatchVersion}) | preset=${activeConfig.preset} | channel=${activeConfig.channel} | sqlite=${Boolean(DatabaseSync)} | safeMode=${cliOpts.safeMode}`
   );
 
-  await cdpManager.sync();
+  try {
+    await cdpManager.sync();
+  } catch (err) {
+    console.error('[Daemon] Initial sync error:', err?.message || err);
+  }
   if (cliOpts.runOnce) {
     cdpManager.closeAll();
     process.exit(0);
