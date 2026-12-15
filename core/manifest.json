@@ -5,32 +5,32 @@
   "fullMetricsNodeVersion": "22.13.0",
   "files": {
     "daemon.mjs": {
-      "sha256": "e2064bfd5b6cc6639c80829f3b1710c5db404e36eaf081aee95e38a32e66816e",
-      "bytes": 6208
+      "sha256": "8c3108e8e33fd7c2ef6336079e7bfca9ee1b90e4ba20b1770e0034eb0fe713dc",
+      "bytes": 6403
     },
     "daemon/activity-previews.mjs": {
       "sha256": "f05aed969209418b42c72b8e8ddebb9006b4376f3e358192df613719a1285e30",
       "bytes": 10497
     },
     "daemon/cdp-bridge.mjs": {
-      "sha256": "9cf5249640985288784897f37132a1e687f307714c2aa2e763d1d819bfc73266",
-      "bytes": 72191
+      "sha256": "baa540ac5605dc80a0c09928b18ef02fbc51eae27e276b043c9caff7f9aabac7",
+      "bytes": 78243
     },
     "daemon/cdp-relaunch.mjs": {
-      "sha256": "a26fbdc61ea7ec95871e1d7ce1b25b78c3ecfcdbcc677cadbd3d59108897d8e3",
-      "bytes": 17032
+      "sha256": "0e64b2b3ec76e4f5e46ab0f027d1735d586e7a19e691a088eed1370f3495099b",
+      "bytes": 21181
     },
     "daemon/ls-log.mjs": {
-      "sha256": "bc81e76d861392490903eede432ecc64913acb8617835cc7aa01b74fb0509834",
-      "bytes": 2123
+      "sha256": "57eb9f9093749d0d0ba6762e2bf4707875447284e4d886f5152096e16c4a77a1",
+      "bytes": 2218
     },
     "daemon/paths.mjs": {
       "sha256": "062c005d635ec43e393a7fce507e323e63e936a5855491af3e45c94dd992ceb7",
       "bytes": 29018
     },
     "daemon/prompt-suggest.mjs": {
-      "sha256": "ba40305ee6c204275afc7cde89825bd54b3f684eed0d2b93b518239d8b887fc2",
-      "bytes": 61893
+      "sha256": "1151e27b35f222ca647986d18430cddc952b6c19ba97ccd81d2ae0a199110102",
+      "bytes": 63316
     },
     "daemon/protobuf.mjs": {
       "sha256": "b8424744ae867c6265c649d731572e9334e8d053840f0c99a94167a29019baa1",
@@ -41,20 +41,20 @@
       "bytes": 21970
     },
     "daemon/ssh-remote.mjs": {
-      "sha256": "4a24219f2fc4a5c3fa192fcd0f01f6e2c0d6b00e4fe968d2cde882cfbc27a72f",
-      "bytes": 37172
+      "sha256": "838e88eda2c96386a5a492f2633cd73435465ae025d63372e5c9dbced615f029",
+      "bytes": 39028
     },
     "daemon/telemetry-renderer.mjs": {
       "sha256": "c2f7b9d30363497fa64697e1a206bf0fdd86752bd02af1140a742d87118514c7",
       "bytes": 22231
     },
     "daemon/updater.mjs": {
-      "sha256": "06c60172a216e114a3be991ef4a0e1218e8bc6dcfeecaba73e422dfba584730e",
-      "bytes": 15871
+      "sha256": "6ea235be555fddfb2c5c81e8da4642c8a7baf05bccb1d935a4634827a23a2fbe",
+      "bytes": 18499
     },
     "daemon/usage-analytics.mjs": {
-      "sha256": "02427baf5250133e4407c8b4b14e5db2f6b573eb4c05bedcc8654a3d4b9f560f",
-      "bytes": 45676
+      "sha256": "a0ab3cb619f30925ab70daec72aedca2f89de2b28ead28a52aeeb9c83f993d80",
+      "bytes": 46212
     },
     "i18n.json": {
       "sha256": "3ba172679a23043020ed34874c2fc72af38791f5008d2395da9e6d86a6fedab2",
