@@ -46,15 +46,28 @@
     return raw;
   }
 
-  function usageAnalyticsChatInfo(chat, state, untitled, isZh = false) {
+  function buildProjectNameMap(state) {
+    const projects = state?.sidebarProjects?.projects;
+    if (!Array.isArray(projects) || projects.length === 0) return null;
+    const map = new Map();
+    for (let i = 0; i < projects.length; i++) {
+      const p = projects[i];
+      if (p && p.id && p.name && !map.has(p.id)) map.set(p.id, String(p.name).trim());
+    }
+    return map;
+  }
+
+  function usageAnalyticsChatInfo(chat, state, untitled, isZh = false, projectMap = null) {
     const summary = state?.trajectorySummaries?.summaries?.[chat.id];
     const projectId = summary?.trajectoryMetadata?.projectId || summary?.projectId || chat.projectId;
-    const project = state?.sidebarProjects?.projects?.find((p) => p?.id === projectId);
+    const projectName = projectMap
+      ? projectMap.get(projectId)
+      : state?.sidebarProjects?.projects?.find((p) => p?.id === projectId)?.name;
     let workspace = '';
     if (projectId === 'outside-of-project' || projectId === 'default-cli-project') {
       workspace = formatUsageProjectLabel(projectId, isZh);
-    } else if (project?.name) {
-      workspace = String(project.name).trim();
+    } else if (projectName) {
+      workspace = String(projectName).trim();
     } else if (projectId) {
       workspace = formatUsageProjectLabel(projectId, isZh);
     }
@@ -65,16 +78,57 @@
     };
   }
 
-  function createUsageAnalyticsPane({ root, request, isZhUi, openChat, sshHosts }) {
+  function createUsageAnalyticsPane({ root, request, isZhUi, openChat, sshHosts, isVisible }) {
     const t = (en, zh) => isZhUi() ? zh : en;
     const locale = () => isZhUi() ? 'zh-CN' : 'en-US';
     const esc = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     })[c]);
     const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
-    const compact = (n) => num(n).toLocaleString(locale(), { notation: 'compact', maximumFractionDigits: 1 });
-    const exact = (n) => num(n).toLocaleString(locale(), { maximumFractionDigits: 1 });
-    const intFmt = (n) => Math.round(num(n)).toLocaleString(locale());
+    const fmtCache = new Map();
+    function getLocaleFormatters(loc) {
+      if (fmtCache.has(loc)) return fmtCache.get(loc);
+      let entry = null;
+      try {
+        entry = {
+          compact: new Intl.NumberFormat(loc, { notation: 'compact', maximumFractionDigits: 1 }),
+          exact: new Intl.NumberFormat(loc, { maximumFractionDigits: 1 }),
+          int: new Intl.NumberFormat(loc),
+          monthDay: new Intl.DateTimeFormat(loc, { month: 'short', day: 'numeric' }),
+          time: new Intl.DateTimeFormat(loc, { hour: '2-digit', minute: '2-digit' })
+        };
+      } catch {
+        entry = null;
+      }
+      fmtCache.set(loc, entry);
+      return entry;
+    }
+    let enMonthDayFmt;
+    let enMonthFmt;
+    const formatEnMonthDay = (d) => {
+      if (enMonthDayFmt === undefined) {
+        try { enMonthDayFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }); } catch { enMonthDayFmt = null; }
+      }
+      return enMonthDayFmt ? enMonthDayFmt.format(d) : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    };
+    const formatEnMonth = (d) => {
+      if (enMonthFmt === undefined) {
+        try { enMonthFmt = new Intl.DateTimeFormat('en-US', { month: 'short' }); } catch { enMonthFmt = null; }
+      }
+      return enMonthFmt ? enMonthFmt.format(d) : d.toLocaleDateString('en-US', { month: 'short' });
+    };
+    const compact = (n) => {
+      const loc = locale(), f = getLocaleFormatters(loc), v = num(n);
+      return f ? f.compact.format(v) : v.toLocaleString(loc, { notation: 'compact', maximumFractionDigits: 1 });
+    };
+    const exact = (n) => {
+      const loc = locale(), f = getLocaleFormatters(loc), v = num(n);
+      return f ? f.exact.format(v) : v.toLocaleString(loc, { maximumFractionDigits: 1 });
+    };
+    const intFmt = (n) => {
+      const loc = locale(), f = getLocaleFormatters(loc), v = Math.round(num(n));
+      return f ? f.int.format(v) : v.toLocaleString(loc);
+    };
     const D_COL = ['var(--ag-ua-d1)', 'var(--ag-ua-d2)', 'var(--ag-ua-d3)', 'var(--ag-ua-d4)', 'var(--ag-ua-d6)'];
     const TOK_COL = {
       cacheRead: 'var(--ag-ua-d1)',
@@ -100,7 +154,7 @@
     };
     let result = null, ticket = 0, destroyed = false, loading = false;
     let expandedLog = '', searchTimer = null;
-    let composingSearch = false, pendingRender = false, pendingFullRender = false;
+    let composingSearch = false, pendingRender = false, pendingFullRender = false, pendingFullRefresh = false;
     let cachedStore = null;
 
     function currentStore() {
@@ -118,13 +172,15 @@
       } catch {}
       return null;
     }
-    function projectLabel(projectId, store) {
+    function projectLabel(projectId, store, projectMap = null) {
       const raw = String(projectId || '').trim();
       if (!raw || raw === 'Unassigned' || raw === 'outside-of-project' || raw === 'default-cli-project') {
         return formatUsageProjectLabel(raw, isZhUi());
       }
-      const proj = store?.sidebarProjects?.projects?.find((p) => p?.id === raw);
-      return proj?.name ? String(proj.name).trim() : raw;
+      const projName = projectMap
+        ? projectMap.get(raw)
+        : store?.sidebarProjects?.projects?.find((p) => p?.id === raw)?.name;
+      return projName ? String(projName).trim() : raw;
     }
     function effortLabel(key) {
       const map = {
@@ -137,10 +193,10 @@
       };
       return Object.hasOwn(map, key) ? map[key] : key;
     }
-    function distItemLabel(groupKey, key, fallback, store) {
+    function distItemLabel(groupKey, key, fallback, store, projectMap = null) {
       if (key === 'Other') return t('Other', '其他');
       if (key === 'Unknown') return t('Unknown', '未知');
-      if (groupKey === 'project') return projectLabel(key, store);
+      if (groupKey === 'project') return projectLabel(key, store, projectMap);
       if (groupKey === 'effort') return effortLabel(key);
       if (groupKey === 'source') return key === 'subagent' ? t('Subagent', '子智能体') : t('Main chat', '主对话');
       const tokMap = {
@@ -172,7 +228,9 @@
       return (d.getMonth() + 1) + '/' + d.getDate();
     }
     function prettyDay(key) {
-      return key ? dateOf(key).toLocaleDateString(locale(), { month: 'short', day: 'numeric' }) : '';
+      if (!key) return '';
+      const d = dateOf(key), loc = locale(), f = getLocaleFormatters(loc);
+      return f ? f.monthDay.format(d) : d.toLocaleDateString(loc, { month: 'short', day: 'numeric' });
     }
     function formatLogDateTime(ms) {
       const d = new Date(num(ms));
@@ -180,7 +238,7 @@
       const hh = String(d.getHours()).padStart(2, '0');
       const mm = String(d.getMinutes()).padStart(2, '0');
       if (isZhUi()) return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hh + ':' + mm;
-      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ' ' + hh + ':' + mm;
+      return formatEnMonthDay(d) + ' ' + hh + ':' + mm;
     }
     function deltaHtml(cur, prev, isPoints = false) {
       const p = num(prev);
@@ -210,7 +268,7 @@
       return 1;
     }
 
-    function filterBar(store) {
+    function filterBar(store, projectMap) {
       const ranges = [
         ['today', t('Today', '今天')],
         ['week', t('Week', '本周')],
@@ -230,13 +288,16 @@
           '</select><span class="ag-ua-chev" aria-hidden="true">⌄</span></label>';
       }
       const hasAnyFilter = Boolean(state.filters.model || state.filters.project || state.filters.effort || state.filters.source || state.selectedDay || state.logChatId);
-      const updated = result?.generatedAtMs ? new Date(result.generatedAtMs).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' }) : '';
+      const updated = result?.generatedAtMs ? (() => {
+        const d = new Date(result.generatedAtMs), loc = locale(), f = getLocaleFormatters(loc);
+        return f ? f.time.format(d) : d.toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit' });
+      })() : '';
       return '<div class="ag-ua-filterbar"><div class="ag-ua-range-group" role="group" aria-label="' + t('Time range', '时间范围') + '">' +
         ranges.map(([key, name]) => '<button type="button" data-ua-action="range" data-ua-value="' + key + '" aria-pressed="' + (state.range === key) + '">' + esc(name) + '</button>').join('') +
         '</div>' +
         (sshHosts.length ? pillSelect('host', t('Host', '主机'), sshHosts, state.host, null, t('Local', '本机')) : '') +
         pillSelect('filter-model', t('Model', '模型'), opts.models || [], state.filters.model) +
-        pillSelect('filter-project', t('Project', '项目'), opts.projects || [], state.filters.project, (id) => projectLabel(id, store)) +
+        pillSelect('filter-project', t('Project', '项目'), opts.projects || [], state.filters.project, (id) => projectLabel(id, store, projectMap)) +
         pillSelect('filter-effort', t('Effort', '强度'), opts.efforts || [], state.filters.effort, effortLabel) +
         pillSelect('filter-source', t('Source', '来源'), ['main', 'subagent'], state.filters.source, (k) => k === 'subagent' ? t('Subagent', '子智能体') : t('Main', '主对话')) +
         (hasAnyFilter ? '<button type="button" class="ag-ua-pill-btn ag-ua-pill-btn--acc" data-ua-action="clear-filters">' + t('Reset ×', '重置 ×') + '</button>' : '') +
@@ -544,8 +605,7 @@
         for (const d of cal.days || []) if (d.tok > maxTok) maxTok = d.tok;
         const endDate = cal.days?.length ? dateOf(cal.days.at(-1).date) : new Date(result?.generatedAtMs || Date.now());
         const startDate = new Date(endDate);
-        startDate.setDate(endDate.getDate() - 181);
-        startDate.setDate(startDate.getDate() - ((startDate.getDay() + 6) % 7));
+        startDate.setDate(endDate.getDate() - ((endDate.getDay() + 6) % 7) - 25 * 7);
         const months = new Array(26).fill('');
         let prevM = -1;
         const grid = Array.from({ length: 7 }, () => []);
@@ -555,7 +615,7 @@
             d.setDate(startDate.getDate() + w * 7 + r);
             if (r === 0 && d.getMonth() !== prevM) {
               prevM = d.getMonth();
-              months[w] = isZhUi() ? (d.getMonth() + 1) + '月' : d.toLocaleDateString('en-US', { month: 'short' });
+              months[w] = isZhUi() ? (d.getMonth() + 1) + '月' : formatEnMonth(d);
             }
             const key = [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
             const fut = d.getTime() > endDate.getTime() + 43200000;
@@ -590,7 +650,7 @@
         '</div></div>' + body + '</div>';
     }
 
-    function donutCard(groupKey, title, iconName, store) {
+    function donutCard(groupKey, title, iconName, store, projectMap) {
       const mode = state.donuts[groupKey] || 'tok';
       const dist = result?.distributions || {};
       const isSourceMode = groupKey === 'tokenType' && mode === 'calls';
@@ -610,7 +670,7 @@
         const dash = Math.max(0.6, pct - 0.8);
         const offset = -acc;
         acc += pct;
-        const lbl = distItemLabel(activeGroup, it.key, it.label, store);
+        const lbl = distItemLabel(activeGroup, it.key, it.label, store, projectMap);
         const val = useCalls ? it.calls : it.totalTok;
         const tip = lbl + ' · ' + intFmt(val) + ' (' + usageAnalyticsShare(pct) + ')';
         return '<circle cx="46" cy="46" r="35" fill="none" stroke="' + colorFor(it.key, idx) + '" stroke-width="10" pathLength="100" stroke-dasharray="' +
@@ -619,7 +679,7 @@
       const filterMap = { model: 'model', project: 'project', effort: 'effort', source: 'source' };
       const filterKey = filterMap[activeGroup] || '';
       const rows = items.map((it, idx) => {
-        const lbl = distItemLabel(activeGroup, it.key, it.label, store);
+        const lbl = distItemLabel(activeGroup, it.key, it.label, store, projectMap);
         const val = useCalls ? it.calls : it.totalTok;
         const pct = useCalls ? num(it.shareCalls) : num(it.shareTok);
         const canFilter = Boolean(filterKey && it.key !== 'Other');
@@ -694,15 +754,15 @@
       return [1, '…', cur - 1, cur, cur + 1, '…', total];
     }
 
-    function buildLogsParts(store) {
+    function buildLogsParts(store, projectMap = null) {
       const logs = result?.logs || { items: [], totalMatched: 0, totalAll: 0, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1 };
       const startIdx = logs.totalMatched > 0 ? (logs.page - 1) * logs.pageSize + 1 : 0;
       const endIdx = Math.min(logs.totalMatched, logs.page * logs.pageSize);
       const rows = logs.items.map((item) => {
         const info = state.host
           ? { title: t('Chat ', '对话 ') + item.chatId.slice(0, 8), workspace: '' }
-          : usageAnalyticsChatInfo({ id: item.chatId, projectId: item.projectId, fallbackTitle: item.fallbackTitle }, store, t('Untitled chat', '未命名对话'), isZhUi());
-        const ws = info.workspace || projectLabel(item.projectId, store);
+          : usageAnalyticsChatInfo({ id: item.chatId, projectId: item.projectId, fallbackTitle: item.fallbackTitle }, store, t('Untitled chat', '未命名对话'), isZhUi(), projectMap);
+        const ws = info.workspace || projectLabel(item.projectId, store, projectMap);
         const projChat = ws ? ws + ' · ' + info.title : info.title;
         const isErr = Boolean(item.errCode || item.errMsg);
         const hit = num(item.cacheHitRate);
@@ -759,11 +819,11 @@
       return { filterSeg, summary, card };
     }
 
-    function logsSection(store) {
+    function logsSection(store, projectMap) {
       const placeholder = state.host
         ? t('Filter by chat ID, model, project or error code…', '筛选对话 ID、模型、项目或错误码…')
         : t('Filter by chat, model, project or error…', '筛选对话、模型、项目或报错…');
-      const parts = buildLogsParts(store);
+      const parts = buildLogsParts(store, projectMap);
       return '<section><div class="ag-ua-log-hd"><div class="ag-ua-log-hd-l"><h4>' + t('Request logs', '详细记录') + '</h4>' +
         '<input type="search" class="ag-ua-log-search" data-ua-control="log-search" value="' + esc(state.logSearch) + '" placeholder="' + esc(placeholder) + '" aria-label="' + esc(placeholder) + '">' +
         '<div class="ag-ua-seg" data-ua-slot="log-filter-seg">' + parts.filterSeg + '</div>' +
@@ -918,13 +978,14 @@
       pendingFullRender = false;
       hideTooltip();
       const store = currentStore();
+      const projectMap = buildProjectNameMap(store);
       const bodyNotice = notice();
       if (!needFull && !bodyNotice) {
         const segSlot = root.querySelector?.('[data-ua-slot="log-filter-seg"]');
         const sumSlot = root.querySelector?.('[data-ua-slot="log-summary"]');
         const cardSlot = root.querySelector?.('[data-ua-slot="log-card"]');
         if (segSlot && sumSlot && cardSlot) {
-          const parts = buildLogsParts(store);
+          const parts = buildLogsParts(store, projectMap);
           segSlot.innerHTML = parts.filterSeg;
           sumSlot.innerHTML = parts.summary;
           cardSlot.innerHTML = parts.card;
@@ -942,15 +1003,15 @@
           quota +
           '<div class="ag-ua-grid-2">' + trendCard() + heatmapCard() + '</div>' +
           '<div class="ag-ua-grid-2">' +
-            donutCard('model', t('Models', '模型分布'), 'cpu', store) +
-            donutCard('project', t('Projects', '项目分布'), 'folder', store) +
+            donutCard('model', t('Models', '模型分布'), 'cpu', store, projectMap) +
+            donutCard('project', t('Projects', '项目分布'), 'folder', store, projectMap) +
           '</div>' +
           '<div class="ag-ua-grid-2">' +
-            donutCard('effort', t('Reasoning effort', '推理强度分布'), 'sliders', store) +
-            donutCard('tokenType', t('Token breakdown', 'Token 构成'), 'layers', store) +
+            donutCard('effort', t('Reasoning effort', '推理强度分布'), 'sliders', store, projectMap) +
+            donutCard('tokenType', t('Token breakdown', 'Token 构成'), 'layers', store, projectMap) +
           '</div>' +
-          logsSection(store);
-      root.innerHTML = '<div class="ag-ua-layout">' + filterBar(store) + mainBody + '</div>';
+          logsSection(store, projectMap);
+      root.innerHTML = '<div class="ag-ua-layout">' + filterBar(store, projectMap) + mainBody + '</div>';
       if (searchActive) {
         const input = root.querySelector('input[data-ua-control="log-search"]');
         if (input && typeof input.focus === 'function') {
@@ -968,9 +1029,11 @@
       const store = currentStore();
       const summaries = store?.trajectorySummaries?.summaries;
       if (!summaries || typeof summaries !== 'object') return [];
+      const projectMap = buildProjectNameMap(store);
+      const zh = isZhUi();
       const out = [];
       for (const cid of Object.keys(summaries)) {
-        const info = usageAnalyticsChatInfo({ id: cid }, store, '', isZhUi());
+        const info = usageAnalyticsChatInfo({ id: cid }, store, '', zh, projectMap);
         if ((info.title + ' ' + info.workspace).toLocaleLowerCase().includes(q)) {
           out.push(cid);
           if (out.length >= 200) break;
@@ -981,6 +1044,7 @@
 
     async function refresh(reuseRemote = false, { logsOnly = false } = {}) {
       if (destroyed) return;
+      if (!logsOnly) pendingFullRefresh = true;
       const current = ++ticket;
       const hadResult = Boolean(result);
       loading = true;
@@ -1006,7 +1070,9 @@
       } finally {
         if (current === ticket && !destroyed) {
           loading = false;
-          render({ logsOnly: Boolean(logsOnly && hadResult) });
+          const useLogsOnly = Boolean(logsOnly && hadResult && !pendingFullRefresh);
+          if (!useLogsOnly) pendingFullRefresh = false;
+          render({ logsOnly: useLogsOnly });
         }
       }
     }
@@ -1032,7 +1098,7 @@
       }
       if (action === 'expand-log') {
         expandedLog = expandedLog === value ? '' : value;
-        render();
+        render({ logsOnly: true });
         return;
       }
       if (action === 'refresh') {
@@ -1081,7 +1147,7 @@
         state.logFilter = value;
         state.logPage = 1;
         expandedLog = '';
-        refresh(true);
+        refresh(true, { logsOnly: true });
         return;
       }
       if (action === 'filter-chat') {
@@ -1096,7 +1162,7 @@
         if (nextPage !== state.logPage) {
           state.logPage = nextPage;
           expandedLog = '';
-          refresh(true);
+          refresh(true, { logsOnly: true });
         }
       }
     }
@@ -1109,7 +1175,7 @@
       if (clamped !== state.logPage) {
         state.logPage = clamped;
         expandedLog = '';
-        refresh(true);
+        refresh(true, { logsOnly: true });
       }
     }
 
@@ -1135,7 +1201,7 @@
           state.logPageSize = nextSize;
           state.logPage = 1;
           expandedLog = '';
-          refresh(true);
+          refresh(true, { logsOnly: true });
         }
         return;
       }
@@ -1219,7 +1285,10 @@
       }
     }
 
-    function onQuota() { if (!destroyed) render(); }
+    function onQuota() {
+      if (destroyed || state.host || (!result && !loading) || (typeof isVisible === 'function' && !isVisible())) return;
+      render();
+    }
 
     const handlers = {
       click: onClick,
@@ -1247,6 +1316,7 @@
         composingSearch = false;
         pendingRender = false;
         pendingFullRender = false;
+        pendingFullRefresh = false;
         clearTimeout(searchTimer);
         searchTimer = null;
         hideTooltip();
@@ -1386,7 +1456,14 @@
             .filter(host => host && !host.startsWith('-') && /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/.test(host))
         )
       );
-      pane = createUsageAnalyticsPane({ root, request, isZhUi: () => Boolean(MODULES.i18n), openChat, sshHosts });
+      pane = createUsageAnalyticsPane({
+        root,
+        request,
+        isZhUi: () => Boolean(MODULES.i18n),
+        openChat,
+        sshHosts,
+        isVisible: () => Boolean(modal && modal.getAttribute('data-ag-analytics-open') === '1')
+      });
       sidebar.addEventListener('click', deactivate, true);
       nav.addEventListener('click', activate);
       if (openRequested) nav.click();

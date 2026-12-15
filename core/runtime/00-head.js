@@ -378,6 +378,8 @@
     }
     window.__ag_zoom_keydown_fn = null;
     window.__ag_settings_click_fn = null;
+    window.__ag_sync_preset_fn = null;
+    window.__ag_set_host_theme_mode = null;
     window.__ag_on_route_change = null;
     window.__ag_activity_open = false;
     window.__ag_body_ready = false;

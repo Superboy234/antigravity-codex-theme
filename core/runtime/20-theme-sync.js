@@ -158,4 +158,18 @@
   }
 
   syncThemePreset();
+
+  if (Array.isArray(window.__ag_cleanup_fns)) {
+    window.__ag_cleanup_fns.push(() => {
+      if (window.__ag_theme_mode_observer) {
+        try { window.__ag_theme_mode_observer.disconnect(); } catch (e) {}
+        window.__ag_theme_mode_observer = null;
+      }
+      if (window.__ag_sync_preset_fn === syncThemePreset) {
+        window.__ag_sync_preset_fn = null;
+      }
+      window.__ag_set_host_theme_mode = null;
+    });
+  }
+
   window.__ag_patch_version = PATCH_VERSION;

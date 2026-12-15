@@ -784,3 +784,117 @@ test('log search preserves Chinese IME composition, defers background re-renders
   assert.notEqual(pane.innerHTML, stuckHtml, 'focusout must clear stuck IME flag and flush deferred render');
   h.cleanup();
 });
+
+test('calendar heatmap includes endDate for all 7 weekdays without truncating recent 1-6 days', async () => {
+  const weekdays = [
+    ['2026-11-30', 6], ['2026-12-01', 5], ['2026-12-02', 4],
+    ['2026-12-03', 3], ['2026-12-04', 2], ['2026-12-05', 1], ['2026-12-06', 0]
+  ];
+  for (const [endDay, expectedFuture] of weekdays) {
+    const h = harness({ zh: false });
+    h.load('68-usage-analytics.js');
+    h.run('mountUsageAnalytics()');
+    h.sandbox.__ag_open_usage_analytics();
+    const pane = h.document.getElementById('ag-analytics-pane');
+    const res = result();
+    res.heatmap.calendar = { days: [{ date: endDay, tok: 500, calls: 4 }], activeDays: 1, maxStreak: 1, currentStreak: 1 };
+    h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, res);
+    await flush();
+    control(pane, 'data-ua-action', 'hm-mode', 'calendar');
+    assert.ok(pane.innerHTML.includes('data-ua-value="' + endDay + '"'), `endDay ${endDay} must be rendered`);
+    assert.equal((pane.innerHTML.match(/class="ag-ua-hmcal-cell"/g) || []).length, 182 - expectedFuture);
+    h.cleanup();
+  }
+});
+
+test('log actions use logsOnly slots, pendingFullRefresh guards in-flight range switches, onQuota skips hidden/remote, and Intl is cached', async () => {
+  const h = harness({ zh: true });
+  h.sandbox.MODULES.sshRemote = true;
+  h.sandbox.boot.userConfig.sshHosts = ['node032'];
+  let nfCount = 0, dtfCount = 0;
+  const OrigNF = Intl.NumberFormat, OrigDTF = Intl.DateTimeFormat;
+  h.sandbox.Intl = {
+    NumberFormat: function (...a) { nfCount++; return new OrigNF(...a); },
+    DateTimeFormat: function (...a) { dtfCount++; return new OrigDTF(...a); }
+  };
+  h.load('68-usage-analytics.js');
+  h.run('mountUsageAnalytics()');
+  h.sandbox.__ag_open_usage_analytics();
+  const pane = h.document.getElementById('ag-analytics-pane');
+  const reply = async (payload = result()) => {
+    h.sandbox.__ag_on_usage_analytics(h.requests.at(-1).reqId, payload);
+    await flush();
+  };
+  await reply({ ...result(), logs: { ...result().logs, totalPages: 12 } });
+  const nfBase = nfCount, dtfBase = dtfCount;
+  assert.ok(nfBase <= 4 && dtfBase <= 4);
+
+  const segSlot = new Element('div'), sumSlot = new Element('span'), cardSlot = new Element('div');
+  segSlot.setAttribute('data-ua-slot', 'log-filter-seg');
+  sumSlot.setAttribute('data-ua-slot', 'log-summary');
+  cardSlot.setAttribute('data-ua-slot', 'log-card');
+  pane.append(segSlot, sumSlot, cardSlot);
+  const sentinel = pane.innerHTML = 'SENTINEL_KEEP_CHARTS';
+
+  const fireBtn = (action, val) => {
+    const b = pane.appendChild(new Element('button'));
+    b.setAttribute('data-ua-action', action);
+    b.setAttribute('data-ua-value', val);
+    b.click();
+    b.remove();
+  };
+  fireBtn('expand-log', result().logs.items[1].id);
+  assert.equal(pane.innerHTML, sentinel);
+  assert.match(cardSlot.innerHTML, /ERROR 429/);
+
+  fireBtn('log-page', '3');
+  await reply({ ...result(), logs: { ...result().logs, page: 3, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinel);
+  assert.match(cardSlot.innerHTML, /第 3 \/ 12 页/);
+  assert.equal(nfCount, nfBase);
+  assert.equal(dtfCount, dtfBase);
+
+  // In-flight range switch + intermediate synchronous renders (onQuota / trend-metric) followed by logsOnly filter must still perform a full render
+  fireBtn('range', '30d');
+  h.document.dispatch('ag-quota-updated');
+  fireBtn('trend-metric', 'calls');
+  pane.append(segSlot, sumSlot, cardSlot);
+  const sentinelMid = pane.innerHTML = 'SENTINEL_AFTER_INTERMEDIATE_RENDER';
+  fireBtn('log-filter', 'error');
+  const latestReq = h.requests.at(-1);
+  assert.equal(latestReq.range, '30d');
+  assert.equal(latestReq.logFilter, 'error');
+  const res30d = result();
+  res30d.kpis.totalTok = 987654;
+  res30d.logs.totalPages = 12;
+  await reply(res30d);
+  assert.notEqual(pane.innerHTML, sentinelMid, 'logsOnly during in-flight full refresh must fall back to full render even after intermediate renders');
+  assert.match(pane.innerHTML, /98\.8万|987\.7K/);
+
+  // Subsequent standalone logsOnly action resumes in-place slot updates once full refresh is delivered
+  pane.append(segSlot, sumSlot, cardSlot);
+  const sentinelAfterFull = pane.innerHTML = 'SENTINEL_AFTER_FULL_DELIVERED';
+  fireBtn('log-page', '4');
+  await reply({ ...res30d, logs: { ...res30d.logs, page: 4, totalPages: 12 } });
+  assert.equal(pane.innerHTML, sentinelAfterFull);
+  assert.match(cardSlot.innerHTML, /第 4 \/ 12 页/);
+
+  // onQuota skips hidden tab & remote host view
+  h.native.click();
+  pane.innerHTML = 'SENTINEL_HIDDEN';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, 'SENTINEL_HIDDEN');
+
+  h.document.getElementById('ag-analytics-nav-btn').click();
+  await reply();
+  const hostSel = pane.appendChild(new Element('select'));
+  hostSel.setAttribute('data-ua-control', 'host');
+  hostSel.value = 'node032';
+  hostSel.dispatch('change');
+  hostSel.remove();
+  await reply();
+  pane.innerHTML = 'SENTINEL_REMOTE';
+  h.document.dispatch('ag-quota-updated');
+  assert.equal(pane.innerHTML, 'SENTINEL_REMOTE');
+  h.cleanup();
+});
