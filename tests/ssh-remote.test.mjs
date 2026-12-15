@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { Writable } from 'node:stream';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   MAX_SYNTH_CHECKPOINT_BYTES,
@@ -355,6 +356,7 @@ test('REMOTE_PY_EXTRACTOR runs cleanly under real python3 --serve, strips prompt
   }
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ssh-py-test-'));
+  let child = null;
   try {
     const cid = '5459f7c3-37ab-4473-bf4c-a9977834e627';
     const convDir = path.join(tmpHome, '.gemini', 'antigravity', 'conversations');
@@ -385,8 +387,8 @@ con.close()
     const seedRes = spawnSync('python3', ['-c', initPy], { encoding: 'utf8', timeout: 5000 });
     assert.equal(seedRes.status, 0, seedRes.stderr);
 
-    const child = spawn('python3', ['-u', scriptPath, '--serve'], {
-      env: { ...process.env, HOME: tmpHome },
+    child = spawn('python3', ['-u', scriptPath, '--serve'], {
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
       stdio: ['pipe', 'pipe', 'pipe']
     });
 
@@ -458,6 +460,89 @@ con.close()
     });
     assert.equal(exitCode, 0);
   } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 1000);
+        timer.unref?.();
+        child.once('exit', () => { clearTimeout(timer); resolve(); });
+        try { child.stdin.end(); } catch {}
+        try { child.kill('SIGTERM'); } catch {}
+      });
+    }
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('ssh-remote catches stdin EPIPE, decodes split multi-byte UTF-8 chunks, skips cooldown on transient error, and refetches on maxIdx rollback', async () => {
+  const cid = '5459f7c3-37ab-4473-bf4c-a9977834e627';
+
+  // 1. stdin EPIPE must not raise uncaughtException
+  const uncaught = [];
+  const onUncaught = (err) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  let stdinErrListeners = 0;
+  try {
+    const epipeCtrl = createSshRemoteController({
+      spawnImpl: () => {
+        const c = createFakeSshChild();
+        c.stdin = new Writable({ write(_ch, _enc, cb) { process.nextTick(() => cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); } });
+        queueMicrotask(() => {
+          stdinErrListeners = c.stdin.listenerCount('error');
+          c.sendStdoutLine({ ready: true, rev: REMOTE_PY_REV });
+        });
+        return c;
+      }
+    });
+    await epipeCtrl.getRemoteMetricsSource(cid, { sshHosts: ['epipe-host'], force: true })?.syncPromise;
+    await new Promise((r) => setTimeout(r, 30));
+    epipeCtrl.stop();
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+  assert.ok(stdinErrListeners >= 1);
+  assert.equal(uncaught.length, 0);
+
+  // 2. Transient remote error avoids 25s cooldown + maxIdx mismatch refetches + real split 3-byte UTF-8 decodes cleanly
+  const row0Hex = buildTestGenRowProto({ inTok: 1000, outTok: 200, maxStepIdx: 2 }).toString('hex');
+  const row1Hex = buildTestGenRowProto({ inTok: 1500, outTok: 300, maxStepIdx: 4 }).toString('hex');
+  const reqs = [];
+  let n = 0;
+  const ctrl = createSshRemoteController({
+    spawnImpl: () => {
+      const c = createFakeSshChild((child, chunk) => {
+        const req = JSON.parse(chunk.trim());
+        reqs.push(req);
+        if (req.usage === 'list') {
+          const utf8Bytes = Buffer.from(JSON.stringify({ id: req.id, dbs: [], note: '連線超時重試' }) + '\n', 'utf8');
+          const leadByte = utf8Bytes.indexOf(0xe9); // 1st byte of 3-byte '連'
+          assert.ok(leadByte > 0);
+          child.stdout.emit('data', utf8Bytes.subarray(0, leadByte + 1));
+          child.stdout.emit('data', utf8Bytes.subarray(leadByte + 1));
+          return;
+        }
+        n += 1;
+        if (n === 1) return child.sendStdoutLine({ id: req.id, found: false, error: true });
+        if (n === 2) return child.sendStdoutLine({ id: req.id, found: true, encoding: 'hex', sig: '100:1|0:0', metaStat: { cnt: 2, maxIdx: 1 }, userStepIdxs: [1], stepStat: { cnt: 5, maxIdx: 4 }, startIdx: 0, genRows: [{ idx: 0, data: row0Hex }, { idx: 1, data: row1Hex }] });
+        if (n === 3) return child.sendStdoutLine({ id: req.id, found: true, encoding: 'hex', sig: '100:2|0:0', metaStat: { cnt: 1, maxIdx: 5 }, userStepIdxs: [1], stepStat: { cnt: 6, maxIdx: 5 }, startIdx: req.start_idx, genRows: [] });
+        child.sendStdoutLine({ id: req.id, found: true, encoding: 'hex', sig: '100:2|0:0', metaStat: { cnt: 1, maxIdx: 5 }, userStepIdxs: [1], stepStat: { cnt: 6, maxIdx: 5 }, startIdx: 0, genRows: [{ idx: 5, data: row1Hex }] });
+      });
+      queueMicrotask(() => c.sendStdoutLine({ ready: true, rev: REMOTE_PY_REV }));
+      return c;
+    }
+  });
+  try {
+    await ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true })?.syncPromise;
+    const s2 = ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true });
+    assert.ok(s2?.syncPromise, 'transient remote error must not trigger 25s cooldown');
+    await s2.syncPromise;
+    await ctrl.getRemoteMetricsSource(cid, { sshHosts: ['host-a'], force: true })?.syncPromise;
+    assert.equal(reqs.length, 4);
+    assert.equal(reqs[3].start_idx, 0);
+
+    const utf8Res = await ctrl.requestUsage('host-a', { usage: 'list' }, { enabled: true, modules: { sshRemote: true }, sshHosts: ['host-a'] });
+    assert.equal(utf8Res.note, '連線超時重試');
+    assert.ok(!utf8Res.note.includes('\ufffd'));
+  } finally {
+    ctrl.stop();
   }
 });

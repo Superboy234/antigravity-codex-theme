@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parseProto } from './protobuf.mjs';
@@ -466,6 +467,13 @@ function killWindowsProcessTree(
   }
 }
 
+export function formatShellCommand(bin, useShell) {
+  const raw = String(bin || '');
+  if (!useShell || !raw) return raw;
+  if (raw.startsWith('"') && raw.endsWith('"')) return raw;
+  return /[\s&()^%!;,=]/.test(raw) ? `"${raw}"` : raw;
+}
+
 export function cleanAgyConversation(
   bin,
   conversationId,
@@ -499,7 +507,7 @@ export function cleanAgyConversation(
 
   let cleaner;
   try {
-    cleaner = spawnImpl(bin, args, spawnOpts);
+    cleaner = spawnImpl(formatShellCommand(bin, useShell), args, spawnOpts);
   } catch {
     return false;
   }
@@ -592,6 +600,8 @@ export async function cleanOrphanedPromptSuggestDbs({
   cliTimeoutMs = 15_000,
   minAgeMs = 60_000,
   maxScan = 500,
+  yieldEvery = 16,
+  isCancelled = null,
   now = () => Date.now(),
   fsImpl = fs
 } = {}) {
@@ -626,7 +636,23 @@ export async function cleanOrphanedPromptSuggestDbs({
     return latestDb;
   }
 
-  let uriImmutableSupported = true;
+  let uriImmutableSupported = null;
+
+  function checkUriImmutableSupport() {
+    if (uriImmutableSupported !== null) return uriImmutableSupported;
+    let probeDb = null;
+    try {
+      probeDb = new DatabaseSync('file::memory:?immutable=1', { readOnly: true });
+      uriImmutableSupported = true;
+    } catch {
+      uriImmutableSupported = false;
+    } finally {
+      if (probeDb) {
+        try { probeDb.close(); } catch {}
+      }
+    }
+    return uriImmutableSupported;
+  }
 
   function openReadOnlyDb(dbPath, dbStat, walStat) {
     const header = readSqliteHeaderInfo(dbPath, fsImpl);
@@ -640,15 +666,11 @@ export async function cleanOrphanedPromptSuggestDbs({
     // Cleanly closed WAL-mode DBs have no -wal (or 0-byte -wal); plain readOnly open would create a
     // fresh 0-byte -wal with mtime=now, tripping the recency guard and littering sidecars on ordinary DBs.
     // Prefer SQLite URI ?immutable=1 (Node >= 22.15), falling back to a temp copy on Node 22.13–22.14.
-    if (uriImmutableSupported) {
-      try {
-        return {
-          db: new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true }),
-          tempDir: ''
-        };
-      } catch {
-        uriImmutableSupported = false;
-      }
+    if (checkUriImmutableSupport()) {
+      return {
+        db: new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true }),
+        tempDir: ''
+      };
     }
 
     if (dbStat.size > MAX_WAL_TEMP_COPY_BYTES) return null;
@@ -690,9 +712,11 @@ export async function cleanOrphanedPromptSuggestDbs({
   }
 
   const matched = [];
+  const yieldStride = Math.max(1, Number(yieldEvery) || 16);
   try {
     // Bound directory reads too, allowing for two SQLite sidecars per DB.
     for (let i = 0; i < maxScan * 3 && result.scanned < maxScan; i += 1) {
+      if (typeof isCancelled === 'function' && isCancelled()) break;
       const entry = dir.readSync();
       if (!entry) break;
       if (!entry.isFile() || entry.name.slice(-3).toLowerCase() !== '.db') continue;
@@ -703,10 +727,15 @@ export async function cleanOrphanedPromptSuggestDbs({
         const candidate = inspectCandidate(path.join(conversationsDir, entry.name), cid);
         if (candidate) {
           matched.push(candidate);
-          continue;
+        } else {
+          result.skipped += 1;
         }
-      } catch {}
-      result.skipped += 1;
+      } catch {
+        result.skipped += 1;
+      }
+      if (result.scanned % yieldStride === 0 && result.scanned < maxScan) {
+        await new Promise((r) => setImmediate(r));
+      }
     }
   } catch {
     // A directory read can fail if it disappears during the sweep.
@@ -714,7 +743,7 @@ export async function cleanOrphanedPromptSuggestDbs({
     try { dir.closeSync(); } catch {}
   }
 
-  if (matched.length === 0) return result;
+  if (matched.length === 0 || (typeof isCancelled === 'function' && isCancelled())) return result;
 
   const canUseCli = Boolean(
     agyBin &&
@@ -745,7 +774,7 @@ export async function cleanOrphanedPromptSuggestDbs({
       if (liveChunk.length === 0) continue;
       try {
         await execFileImpl(
-          agyBin,
+          formatShellCommand(agyBin, useShell),
           ['conversations', 'clean', '--yes', ...liveChunk.map((item) => item.cid)],
           {
             cwd: os.tmpdir(),
@@ -946,6 +975,7 @@ export function createPromptSuggestionEngine({
         const agyBin = getAgyBin();
         const allowRealCli = spawnImpl === spawn;
         for (const conversationsDir of new Set(getConversationsDirs())) {
+          if (orphanSweepTimer !== timer || !isEnabled()) break;
           await cleanOrphanedPromptSuggestDbs({
             conversationsDir,
             getDatabaseSync: () => DatabaseSync,
@@ -955,6 +985,7 @@ export function createPromptSuggestionEngine({
             execFileImpl,
             allowRealCli,
             minAgeMs: orphanMinAgeMs,
+            isCancelled: () => orphanSweepTimer !== timer || !isEnabled(),
             now
           });
         }
@@ -1486,7 +1517,7 @@ export function createPromptSuggestionEngine({
         }
       };
       if (!isWin) spawnOpts.detached = true;
-      child = spawnImpl(bin, spawnArgs, spawnOpts);
+      child = spawnImpl(formatShellCommand(bin, useShell), spawnArgs, spawnOpts);
     } catch (err) {
       removeSettingsTempDir(settingsTempDir);
       invalidateAgyBinIfMissing(err);
@@ -1504,6 +1535,7 @@ export function createPromptSuggestionEngine({
     proc = child;
     starting = false;
     let childBuf = '';
+    const stdoutDecoder = new StringDecoder('utf8');
     let childStderr = '';
     let childFailed = false;
     if (child.stderr && typeof child.stderr.on === 'function') {
@@ -1518,7 +1550,7 @@ export function createPromptSuggestionEngine({
 
     child.stdout.on('data', (chunk) => {
       if (proc !== child) return;
-      childBuf += chunk.toString('utf8');
+      childBuf += chunk instanceof Uint8Array ? stdoutDecoder.write(chunk) : String(chunk);
       const lines = childBuf.split('\n');
       childBuf = lines.pop() || '';
       for (const line of lines) {
@@ -1821,7 +1853,7 @@ export function createPromptSuggestionEngine({
           ? ''
           : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
         const useShell = isWin && /\.(cmd|bat)$/i.test(bin);
-        const { stdout } = await execFileImpl(bin, ['models'], {
+        const { stdout } = await execFileImpl(formatShellCommand(bin, useShell), ['models'], {
           cwd: os.tmpdir(),
           timeout: MODELS_FETCH_TIMEOUT_MS,
           maxBuffer: 512 * 1024,

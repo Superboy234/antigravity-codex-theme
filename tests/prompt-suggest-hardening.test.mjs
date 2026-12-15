@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PROMPT_SUGGEST_AGY_SETTINGS,
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
@@ -14,6 +15,7 @@ import {
   cleanOrphanedPromptSuggestDbs,
   cleanPromptSuggestionText,
   createPromptSuggestionEngine,
+  formatShellCommand,
   isTransientStartupNetworkError
 } from '../core/daemon/prompt-suggest.mjs';
 import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
@@ -1425,5 +1427,137 @@ test('Windows worker retirement avoids TerminateProcess orphan leaks and uses pr
     ]);
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('formatShellCommand quotes spaced Windows .cmd paths across all 4 call sites while preserving plain paths', async (t) => {
+  const spacedBin = 'C:\\Users\\John Doe\\AppData\\Local\\agy\\bin\\agy.cmd';
+  const quoted = `"${spacedBin}"`;
+  assert.equal(formatShellCommand('C:\\Users\\demo\\agy.cmd', true), 'C:\\Users\\demo\\agy.cmd');
+  assert.equal(formatShellCommand(spacedBin, true), quoted);
+  assert.equal(formatShellCommand(spacedBin, false), spacedBin);
+
+  const seen = [];
+  cleanAgyConversation(spacedBin, UUID_A, {
+    platform: 'win32',
+    spawnImpl: (bin, args, opts) => { seen.push(['clean', bin, opts.shell]); return createMockChild(bin, args, opts); }
+  });
+
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  writeDb(UUID_A);
+  await cleanOrphanedPromptSuggestDbs({
+    conversationsDir,
+    getDatabaseSync: () => DatabaseSync,
+    agyBin: spacedBin,
+    platform: 'win32',
+    now,
+    execFileImpl: async (bin, args, opts) => {
+      seen.push(['orphan', bin, opts.shell]);
+      for (const cid of args.slice(3)) fs.rmSync(path.join(conversationsDir, `${cid}.db`), { force: true });
+      return { stdout: '', stderr: '' };
+    }
+  });
+
+  let worker;
+  const engine = createPromptSuggestionEngine({
+    platform: 'win32',
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => spacedBin,
+    spawnImpl: (bin, args, opts) => { seen.push(['worker', bin, opts.shell]); return (worker = createMockChild(bin, args, opts)); },
+    execFileImpl: async (bin, _args, opts) => { seen.push(['models', bin, opts.shell]); return { stdout: 'Gemini 4 Flash\n  - gemini-4-flash (Gemini 4 Flash)\n', stderr: '' }; }
+  });
+  try {
+    engine.syncState({ eagerStart: true });
+    await engine.listModels({ force: true });
+  } finally {
+    engine.stop();
+    worker?.finishExit(0, null);
+  }
+  assert.deepEqual(seen, [
+    ['clean', quoted, true],
+    ['orphan', quoted, true],
+    ['worker', quoted, true],
+    ['models', quoted, true]
+  ]);
+});
+
+test('cleanOrphanedPromptSuggestDbs isolates single-file URI open errors across Node 22.14+ and supports isCancelled', async (t) => {
+  const { DatabaseSync, conversationsDir, now, writeDb } = await orphanDbFixture(t);
+  const badCid = '00000000-1111-4111-8111-000000000001';
+  const goodCid1 = '00000000-1111-4111-8111-000000000002';
+  const goodCid2 = '00000000-1111-4111-8111-000000000003';
+  for (const cid of [badCid, goodCid1, goodCid2]) writeDb(cid, undefined, { wal: true, walCheckpointed: true });
+
+  const openedUris = [];
+  class SingleBadFileDb {
+    constructor(location, options) {
+      const loc = String(location);
+      this.tempDir = '';
+      if (loc.startsWith('file::memory:')) { this.db = new DatabaseSync(':memory:'); return; }
+      if (loc.startsWith('file:')) {
+        openedUris.push(loc);
+        if (loc.includes(badCid)) throw new Error('simulated single-file error');
+        try {
+          this.db = new DatabaseSync(loc, options);
+        } catch {
+          const realPath = fileURLToPath(loc.split('?')[0]);
+          this.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-uri-sim-'));
+          const copyPath = path.join(this.tempDir, 'sim.db');
+          fs.copyFileSync(realPath, copyPath);
+          this.db = new DatabaseSync(copyPath, options);
+        }
+        return;
+      }
+      this.db = new DatabaseSync(location, options);
+    }
+    prepare(sql) { return this.db.prepare(sql); }
+    close() {
+      try { this.db.close(); } finally {
+        if (this.tempDir) try { fs.rmSync(this.tempDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+  let copyCount = 0;
+  const fsSpy = { ...fs, copyFileSync(...args) { copyCount += 1; return fs.copyFileSync(...args); } };
+  const res = await cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => SingleBadFileDb, fsImpl: fsSpy, yieldEvery: 1, now });
+  assert.deepEqual({ scanned: res.scanned, cleaned: res.cleaned, skipped: res.skipped }, { scanned: 3, cleaned: 2, skipped: 1 });
+  assert.equal(copyCount, 0);
+  for (const cid of [badCid, goodCid1, goodCid2]) {
+    assert.ok(openedUris.some((u) => u.includes(cid) && u.endsWith('?immutable=1')));
+  }
+
+  writeDb(goodCid1, undefined, { wal: true, walCheckpointed: true });
+  writeDb(goodCid2, undefined, { wal: true, walCheckpointed: true });
+  let checks = 0;
+  const cancelled = await cleanOrphanedPromptSuggestDbs({ conversationsDir, getDatabaseSync: () => DatabaseSync, yieldEvery: 1, isCancelled: () => ++checks > 1, now });
+  assert.equal(cancelled.scanned, 1);
+  assert.equal(cancelled.cleaned, 0);
+});
+
+test('prompt-suggest worker stdout preserves multi-byte UTF-8 characters split across chunks', async () => {
+  let child;
+  const engine = createPromptSuggestionEngine({
+    platform: 'linux',
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true } }),
+    resolveBin: () => '/usr/local/bin/agy',
+    spawnImpl: (bin, args, opts) => (child = createMockChild(bin, args, opts))
+  });
+  try {
+    engine.syncState({ eagerStart: true });
+    warmWorker(child);
+    const reqP = engine.suggestWithMeta({ fingerprint: 'fp-utf8', conversationId: UUID_A, lastUser: '請檢查效能', lastAssistant: '已完成修復' });
+    assert.equal(await waitFor(() => child.written.length >= 2), true);
+    const payload = Buffer.from(JSON.stringify({ event: 'result', result: { response: '繼續補充單元測試' } }) + '\n', 'utf8');
+    const splitAt = payload.indexOf(0xe5) + 1;
+    assert.ok(splitAt > 1);
+    child.stdout.emit('data', payload.subarray(0, splitAt));
+    child.stdout.emit('data', payload.subarray(splitAt));
+    const out = await reqP;
+    assert.equal(out.completed, true);
+    assert.equal(out.suggestion, '繼續補充單元測試');
+    assert.ok(!out.suggestion.includes('\ufffd'));
+  } finally {
+    engine.stop();
+    child?.finishExit(0, null);
   }
 });

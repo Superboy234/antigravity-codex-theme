@@ -20,9 +20,17 @@ function makeCascadeId(n) {
   return `bbbbbbbb-1234-4321-abcd-${String(n).padStart(12, '0')}`;
 }
 
+const dirOpenDbs = new Map();
+
 function createTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sqlite-metrics-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  dirOpenDbs.set(dir, new Set());
+  t.after(() => {
+    const dbs = dirOpenDbs.get(dir);
+    dirOpenDbs.delete(dir);
+    if (dbs) for (const db of dbs) try { db.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -85,6 +93,7 @@ function buildStepTimestampMeta(sec, nanos = 0) {
 function openWalConversationDb(dir, cascadeId) {
   const dbPath = path.join(dir, `${cascadeId}.db`);
   const db = new DatabaseSync(dbPath);
+  dirOpenDbs.get(dir)?.add(db);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA wal_autocheckpoint = 0;
@@ -119,7 +128,6 @@ test('parseConversationMetrics extracts multi-turn token, step, context, and mod
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(1);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700000100), stepPayload: Buffer.from('turn1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700000101) });
@@ -223,7 +231,6 @@ test('signature cache hit skips redundant re-query and incremental WAL writes up
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(2);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700001000), stepPayload: Buffer.from('q1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700001001) });
@@ -318,7 +325,6 @@ test('WAL checkpoint (TRUNCATE) and step-shrink compaction rebuild clean state w
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(3);
   const { db, dbPath } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700003000), stepPayload: Buffer.from('s1') });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700003001) });
@@ -438,7 +444,6 @@ test('handles missing DB, invalid cascadeId, corrupt SQLite file, and corrupt pr
   // 4. Real WAL DB containing only corrupt protobuf bytes
   const corruptProtoId = makeCascadeId(12);
   const { db: dbOnlyCorrupt } = openWalConversationDb(dir, corruptProtoId);
-  t.after(() => dbOnlyCorrupt.close());
   insertStepRow(dbOnlyCorrupt, 1, 14, 3);
   insertGenRow(dbOnlyCorrupt, 0, Buffer.from([0x0a, 0x7f, 0xff, 0xff]));
   const onlyCorruptRes = reader.parseConversationMetrics(corruptProtoId, dir);
@@ -447,7 +452,6 @@ test('handles missing DB, invalid cascadeId, corrupt SQLite file, and corrupt pr
   // 5. Real WAL DB with a corrupt row mixed with a valid row
   const mixedProtoId = makeCascadeId(13);
   const { db: dbMixed } = openWalConversationDb(dir, mixedProtoId);
-  t.after(() => dbMixed.close());
   insertStepRow(dbMixed, 1, 14, 3, { metadata: buildStepTimestampMeta(1700004000) });
   insertStepRow(dbMixed, 2, 15, 3, { metadata: buildStepTimestampMeta(1700004001) });
   insertGenRow(dbMixed, 0, Buffer.from([0x0a, 0x7f, 0x12, 0x50]));
@@ -475,7 +479,6 @@ test('telemetryCacheMode toggles between session, step, and uncached fallback', 
   const dir = createTempDir(t);
   const cascadeId = makeCascadeId(4);
   const { db } = openWalConversationDb(dir, cascadeId);
-  t.after(() => db.close());
 
   insertStepRow(db, 1, 14, 3, { metadata: buildStepTimestampMeta(1700005000) });
   insertStepRow(db, 2, 15, 3, { metadata: buildStepTimestampMeta(1700005001) });
