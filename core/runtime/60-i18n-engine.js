@@ -89,7 +89,7 @@
     }
 
     const CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR =
-      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble:not([data-testid="rewind-request-step"] .agy-user-bubble), .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics';
+      'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble:not([data-testid="rewind-request-step"] .agy-user-bubble), .prose, .markdown, [class*="chat-message"], .monaco-editor, .monaco-diff-editor, .cm-editor, .cm-content, .cm-line, .code-block, .code-line, .line-content, [class*="language-"], [data-testid="code-gutter-diff"], .xterm, #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics, #ag-quota, .ag-quota, #ag-quota-popover, .ag-quota-tt, #ag-activity-toggle-btn, #ag-activity-view, #ag-activity-options-menu, #ag-activity-tooltip, .ag-prompt-ghost-overlay, .ag-prompt-ghost-text, .ag-prompt-ghost-kbd, #ag-analytics-nav-btn, #ag-analytics-pane, #ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
     const TEXT_IMMUTABLE_EXCLUDE_SELECTOR = 'textarea, input, ' + CONTAINER_IMMUTABLE_EXCLUDE_SELECTOR;
 
     const mergedExcludeParts = splitTopLevelSelectors(DEFAULT_EXCLUDE_I18N);
@@ -535,6 +535,20 @@
 
     const BUILTIN_PROJECT_HEADER_LABELS = new Set(['Standalone', 'Archived']);
     const BUILTIN_BREADCRUMB_LABELS = new Set(['Standalone', 'Archived', 'New Conversation', 'New conversation']);
+    const CONTEXTUAL_SUPPRESS_SELECTOR =
+      '[data-testid="project-header"]:not([data-project-icon="archived"]), [data-testid="conversation-group-header"], a[data-testid="breadcrumb-segment"][href*="project="], span[data-testid="breadcrumb-segment"], [data-testid="rewind-request-step"]';
+    const CONTEXTUAL_EXACT_KEYS = new Set([
+      'Plan', 'Pin', 'Unpin', 'Default', 'View', 'Type', 'Actions', 'Machine', 'Blocked',
+      'when working', 'in this project', 'in this workspace', 'Manage', 'Agents', 'People',
+      'Finish signing in to', 'in your browser.', 'in your browser', '% used', 'of', 'Free',
+      'available', 'This will restore your', 'back to 100% using your', 'soonest-expiring banked reset',
+      'banked reset', 'You have', 'Add', 'to use Gemini models at API pricing for chats on this computer.',
+      'Trust', 'Untrust', 'Trusted', 'Approve', 'Action', 'App', 'Window', 'Element', 'To', 'Site',
+      'Verified', 'A personal skill named', 'already exists. Replace it with the selected folder?',
+      'Replace', 'Queued', 'Accurate', 'Skip', 'Configure', 'Global', 'Key', 'Value', 'Scope',
+      'Repo', 'Status', 'Name', 'Tomorrow', 'Rewind to before', 'Rewind', 'Thinking', 'Update',
+      'Before', 'After', 'Admin', 'Member', 'Accept', 'Decline', 'Review', 'comment', 's'
+    ]);
 
     function resolveContextualDictTranslation(trimmed, contextEl, baseVal, isAttr) {
       if (!contextEl || !contextEl.closest) return baseVal;
@@ -542,7 +556,8 @@
         Boolean(isAttr) &&
         typeof contextEl.textContent === 'string' &&
         contextEl.textContent.trim() === trimmed;
-      if (!isAttr || isTruncatedTooltipMirror) {
+      const inSuppressScope = Boolean(contextEl.closest(CONTEXTUAL_SUPPRESS_SELECTOR));
+      if (inSuppressScope && (!isAttr || isTruncatedTooltipMirror)) {
         if (
           !BUILTIN_PROJECT_HEADER_LABELS.has(trimmed) &&
           contextEl.closest('[data-testid="project-header"]:not([data-project-icon="archived"])')
@@ -567,6 +582,21 @@
         ) {
           return null;
         }
+      }
+      if (!CONTEXTUAL_EXACT_KEYS.has(trimmed)) {
+        if (
+          baseVal === undefined &&
+          trimmed.endsWith(' is minimized') &&
+          contextEl.closest('[data-testid="computer-live-state-minimized"]')
+        ) {
+          const mMin = trimmed.match(RE_WINDOW_MINIMIZED);
+          if (mMin) return mMin[1].trim() + ' 已最小化';
+        }
+        if (inSuppressScope && contextEl.closest('[data-testid="rewind-request-step"]')) {
+          if (isAttr && !isTruncatedTooltipMirror && contextEl.closest('button')) return baseVal;
+          return null;
+        }
+        return baseVal;
       }
       if (trimmed === 'Plan' && baseVal === '计划' && contextEl.closest('[role="dialog"]')) {
         return '方案套餐';
@@ -745,11 +775,15 @@
       ) {
         return '明天';
       }
-      if (baseVal === undefined && contextEl.closest('[data-testid="computer-live-state-minimized"]')) {
+      if (
+        baseVal === undefined &&
+        trimmed.endsWith(' is minimized') &&
+        contextEl.closest('[data-testid="computer-live-state-minimized"]')
+      ) {
         const mMin = trimmed.match(RE_WINDOW_MINIMIZED);
         if (mMin) return mMin[1].trim() + ' 已最小化';
       }
-      if (contextEl.closest('[data-testid="rewind-request-step"]')) {
+      if (inSuppressScope && contextEl.closest('[data-testid="rewind-request-step"]')) {
         const hasTitleAttr = Boolean(contextEl.getAttribute && contextEl.getAttribute('title'));
         if (!isAttr && !hasTitleAttr && trimmed === 'Rewind to before') return '回退至此之前';
         if (!isAttr && !hasTitleAttr && trimmed === 'Rewind') return '回退';
@@ -816,14 +850,19 @@
       if (!trimmed) return null;
 
       // 1. 无原型静态词典 O(1) 精确匹配（多词附 Sentence/Title Case 大小写回退）+ 上下文消歧（附句尾句号自动回退；函数式 replace 防止 $&/$1 二次展开）
-      let replacement = resolveContextualDictTranslation(trimmed, contextEl, lookupRawDict(trimmed), false);
+      const rawHit = lookupRawDict(trimmed);
+      if (rawHit === undefined && !RE_HAS_ALPHA.test(trimmed)) return null;
+      let replacement = resolveContextualDictTranslation(trimmed, contextEl, rawHit, false);
       if (replacement === null) return null;
       if (typeof replacement !== 'string' && trimmed.endsWith('.')) {
         const stem = trimmed.slice(0, -1);
-        const withoutDot = resolveContextualDictTranslation(stem, contextEl, lookupRawDict(stem), false);
-        if (withoutDot === null) return null;
-        if (typeof withoutDot === 'string') {
-          replacement = withoutDot.endsWith('。') ? withoutDot : withoutDot + '。';
+        const stemHit = lookupRawDict(stem);
+        if (stemHit !== undefined || CONTEXTUAL_EXACT_KEYS.has(stem) || stem.endsWith(' is minimized')) {
+          const withoutDot = resolveContextualDictTranslation(stem, contextEl, stemHit, false);
+          if (withoutDot === null) return null;
+          if (typeof withoutDot === 'string') {
+            replacement = withoutDot.endsWith('。') ? withoutDot : withoutDot + '。';
+          }
         }
       }
       if (typeof replacement === 'string') {
@@ -1495,19 +1534,33 @@
       }
     }
 
+    const I18N_ATTR_MISS_SEQ = (window.__ag_i18n_boot_seq = (window.__ag_i18n_boot_seq || 0) + 1);
+    const ATTR_ORIG_MAP = {
+      title: 'data-ag-orig-title',
+      placeholder: 'data-ag-orig-placeholder',
+      'aria-label': 'data-ag-orig-aria-label'
+    };
+
     function translateSingleAttr(el, attrName, origDataAttr, customResolver) {
       const verProp = '__ag_attr_ver_' + attrName;
+      const missValProp = '__ag_attr_miss_val_' + attrName;
+      const missSeqProp = '__ag_attr_miss_seq_' + attrName;
       const lastDataAttr = origDataAttr + '-last';
       const cur = el.getAttribute(attrName);
       if (!cur) {
         if (el.hasAttribute(origDataAttr)) el.removeAttribute(origDataAttr);
         if (el.hasAttribute(lastDataAttr)) el.removeAttribute(lastDataAttr);
         delete el[verProp];
+        delete el[missValProp];
+        delete el[missSeqProp];
         return;
       }
       const savedOrig = el.getAttribute(origDataAttr);
       const savedLast = el.getAttribute(lastDataAttr);
       if (savedOrig !== null && savedLast === cur && el[verProp] === PATCH_VERSION) {
+        return;
+      }
+      if (savedOrig === null && el[missSeqProp] === I18N_ATTR_MISS_SEQ && el[missValProp] === cur) {
         return;
       }
       const origVal = savedOrig !== null && savedLast === cur ? savedOrig : cur;
@@ -1524,6 +1577,8 @@
         if (savedOrig !== origVal) el.setAttribute(origDataAttr, origVal);
         if (savedLast !== nextVal) el.setAttribute(lastDataAttr, nextVal);
         el[verProp] = PATCH_VERSION;
+        delete el[missValProp];
+        delete el[missSeqProp];
         if (cur !== nextVal) {
           el.setAttribute(attrName, nextVal);
         }
@@ -1534,6 +1589,8 @@
         if (savedOrig !== null) el.removeAttribute(origDataAttr);
         if (savedLast !== null) el.removeAttribute(lastDataAttr);
         el[verProp] = PATCH_VERSION;
+        el[missValProp] = origVal;
+        el[missSeqProp] = I18N_ATTR_MISS_SEQ;
       }
     }
 
@@ -1773,14 +1830,35 @@
         const m = mutations[i];
         if (m.type === 'characterData') {
           const t = m.target;
-          if (t && t.parentElement && !isExcludedElement(t.parentElement, batchSafeSet)) {
+          if (!t) continue;
+          const rec = origTextMap.get(t);
+          if (rec && rec.lastVal === t.nodeValue && rec.ver === PATCH_VERSION) continue;
+          if (t.parentElement && !isExcludedElement(t.parentElement, batchSafeSet)) {
             dirtyRoots.add(t);
           }
         } else if (m.type === 'attributes') {
           const el = m.target;
-          if (el && el.nodeType === 1 && canTranslateElementAttrs(el, batchSafeSet)) {
+          if (!el || el.nodeType !== 1) continue;
+          const attrName = m.attributeName;
+          const origAttr = attrName ? ATTR_ORIG_MAP[attrName] : null;
+          if (origAttr) {
+            const curVal = el.getAttribute(attrName);
+            if (
+              curVal &&
+              el['__ag_attr_ver_' + attrName] === PATCH_VERSION &&
+              el.getAttribute(origAttr) !== null &&
+              el.getAttribute(origAttr + '-last') === curVal
+            ) {
+              continue;
+            }
+          }
+          if (canTranslateElementAttrs(el, batchSafeSet)) {
             try {
-              translateElementAttrs(el);
+              if (origAttr) {
+                translateSingleAttr(el, attrName, origAttr, resolveAttrTranslation);
+              } else {
+                translateElementAttrs(el);
+              }
             } catch (e) {}
           }
         } else if (m.type === 'childList' && m.addedNodes.length > 0) {

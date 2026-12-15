@@ -136,8 +136,8 @@
     const stRetrying = Boolean(st && st.pendingRetrying);
     const liveRetrying = Boolean(
       isExecuting &&
-        hasProvider &&
-        (execCase === 'modelRequest' || Boolean(loadingRetryMatch) || isLiveNonCancelErr)
+        (Boolean(loadingRetryMatch) ||
+          (hasProvider && (execCase === 'modelRequest' || isLiveNonCancelErr)))
     );
     const isRetrying = Boolean(isExecuting && !liveDefinitelyStopped && (stRetrying || liveRetrying));
 

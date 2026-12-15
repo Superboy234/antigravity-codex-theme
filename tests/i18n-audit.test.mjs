@@ -1644,3 +1644,94 @@ test('60-i18n-engine handles Antigravity 2.40.0 dynamic templates, split comment
     h.cleanup();
   }
 });
+
+test('60-i18n-engine perf: short-circuits non-alpha & contextual closest() lookups, skips self-triggered MO loops, caches attr misses & immutable containers', () => {
+  let closestCalls = 0;
+  const makeCountedEl = (opts = {}) => {
+    const el = mkEl(opts);
+    const origClosest = el.closest.bind(el);
+    el.closest = (sel) => {
+      closestCalls += 1;
+      return origClosest(sel);
+    };
+    return el;
+  };
+
+  const numEl = makeCountedEl();
+  const cjkEl = makeCountedEl();
+  const asciiEl = makeCountedEl();
+  const dotEl = makeCountedEl();
+  const translatableEl = makeCountedEl();
+  const attrEl = makeCountedEl({
+    tagName: 'BUTTON',
+    attrs: { title: 'Settings', 'aria-label': 'untranslatable-file.ts', placeholder: 'Search' }
+  });
+  const proseContainer = makeCountedEl({ closestMatchers: ['.prose'] });
+  const quotaContainer = makeCountedEl({ closestMatchers: ['#ag-quota'] });
+  const analyticsContainer = makeCountedEl({ closestMatchers: ['#ag-analytics-pane'] });
+
+  const numText = { nodeType: 3, nodeValue: '12:34', parentElement: numEl, isConnected: true };
+  const cjkText = { nodeType: 3, nodeValue: '已完成', parentElement: cjkEl, isConnected: true };
+  const asciiText = { nodeType: 3, nodeValue: 'Claude Opus 4.6', parentElement: asciiEl, isConnected: true };
+  const dotText = { nodeType: 3, nodeValue: 'package.json.', parentElement: dotEl, isConnected: true };
+  const settingsText = { nodeType: 3, nodeValue: 'Settings', parentElement: translatableEl, isConnected: true };
+
+  const h = runI18nHarness({
+    nodes: [numText, cjkText, asciiText, dotText, settingsText],
+    attrEls: [attrEl]
+  });
+  try {
+    assert.equal(settingsText.nodeValue, '系统设置');
+    assert.equal(attrEl.getAttribute('title'), '系统设置');
+    assert.equal(attrEl.getAttribute('aria-label'), 'untranslatable-file.ts');
+    assert.equal(attrEl.getAttribute('placeholder'), '搜索');
+    assert.ok(closestCalls <= 12, `Expected <= 12 total closest() calls, got ${closestCalls}`);
+
+    const obs = h.observerInstances[h.observerInstances.length - 1];
+    assert.ok(obs, 'i18n MutationObserver should be registered');
+
+    // 1. Self-triggered characterData skips isExcludedElement and flush scheduling
+    closestCalls = 0;
+    obs.trigger([{ type: 'characterData', target: settingsText }]);
+    assert.equal(closestCalls, 0);
+    assert.equal(h.pendingRafs.size, 0);
+    assert.equal(h.pendingTimers.size, 0);
+
+    // 2. Self-triggered attribute mutation short-circuits before canTranslateElementAttrs
+    closestCalls = 0;
+    obs.trigger([{ type: 'attributes', target: attrEl, attributeName: 'title' }]);
+    assert.equal(closestCalls, 0);
+
+    // 3. Cached untranslatable aria-label miss avoids re-running contextual closest() and unrelated attrs
+    let attrGetCalls = 0;
+    const origGetAttr = attrEl.getAttribute.bind(attrEl);
+    attrEl.getAttribute = (k) => {
+      attrGetCalls += 1;
+      return origGetAttr(k);
+    };
+    closestCalls = 0;
+    obs.trigger([{ type: 'attributes', target: attrEl, attributeName: 'aria-label' }]);
+    assert.equal(closestCalls, 2);
+    assert.ok(attrGetCalls <= 6);
+
+    // 4. .prose, #ag-quota, and #ag-analytics-pane cache in immutableTextExclCache
+    closestCalls = 0;
+    obs.trigger([
+      { type: 'childList', target: proseContainer, addedNodes: [{ nodeType: 3, nodeValue: 'hello' }] },
+      { type: 'childList', target: quotaContainer, addedNodes: [{ nodeType: 3, nodeValue: '90%' }] },
+      { type: 'childList', target: analyticsContainer, addedNodes: [{ nodeType: 3, nodeValue: '42k' }] }
+    ]);
+    assert.equal(closestCalls, 3);
+    assert.equal(h.pendingRafs.size, 0);
+
+    closestCalls = 0;
+    obs.trigger([
+      { type: 'childList', target: proseContainer, addedNodes: [{ nodeType: 3, nodeValue: 'world' }] },
+      { type: 'childList', target: quotaContainer, addedNodes: [{ nodeType: 3, nodeValue: '85%' }] },
+      { type: 'childList', target: analyticsContainer, addedNodes: [{ nodeType: 3, nodeValue: '43k' }] }
+    ]);
+    assert.equal(closestCalls, 0);
+  } finally {
+    h.cleanup();
+  }
+});
