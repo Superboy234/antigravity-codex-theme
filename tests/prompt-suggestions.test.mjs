@@ -3779,3 +3779,103 @@ test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
+
+test('frontend perf & dark CSS: single innerText read, zero keydown layout on normal keys, ignored plugin mutations, cached overlay styles, and native dark-mode CSS', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-perf-v2',
+    userText: '检查性能',
+    assistantText: '已完成代码审查。'
+  });
+  h.body.appendChild(pane.view);
+
+  const quotaEl = h.document.createElement('DIV');
+  quotaEl.setAttribute('id', 'ag-quota');
+  h.body.appendChild(quotaEl);
+  const analyticsPane = h.document.createElement('DIV');
+  analyticsPane.setAttribute('id', 'ag-analytics-pane');
+  h.body.appendChild(analyticsPane);
+
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '运行回归测试' });
+  assert.equal(h.getVisibleOverlayText(pane.host), '运行回归测试');
+
+  let assistInnerTextReads = 0;
+  let editorInnerTextReads = 0;
+  let editorRectReads = 0;
+  let overlayStyleWrites = 0;
+
+  const origAssistDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(pane.assistantEl), 'innerText');
+  Object.defineProperty(pane.assistantEl, 'innerText', {
+    configurable: true,
+    get() {
+      assistInnerTextReads += 1;
+      return origAssistDesc.get.call(this);
+    },
+    set(v) {
+      origAssistDesc.set.call(this, v);
+    }
+  });
+  const origEditorDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(pane.editor), 'innerText');
+  Object.defineProperty(pane.editor, 'innerText', {
+    configurable: true,
+    get() {
+      editorInnerTextReads += 1;
+      return origEditorDesc.get.call(this);
+    },
+    set(v) {
+      origEditorDesc.set.call(this, v);
+    }
+  });
+  const origEditorRect = pane.editor.getBoundingClientRect.bind(pane.editor);
+  pane.editor.getBoundingClientRect = () => {
+    editorRectReads += 1;
+    return origEditorRect();
+  };
+  const ov = pane.host.querySelector('.ag-prompt-ghost-overlay');
+  assert.ok(ov);
+  ov.style = new Proxy(ov.style, {
+    set(target, prop, val) {
+      overlayStyleWrites += 1;
+      target[prop] = val;
+      return true;
+    }
+  });
+
+  // 1) Normal keys on empty editor with visible suggestion must NOT run discoverPanes/evaluatePane
+  pane.editor.focus();
+  h.document.dispatchEvent('keydown', { key: 'a', keyCode: 65 });
+  h.document.dispatchEvent('keydown', { key: 'Shift', keyCode: 16 });
+  assert.equal(editorInnerTextReads, 0);
+  assert.equal(assistInnerTextReads, 0);
+  assert.equal(editorRectReads, 0);
+
+  // 2) Plugin-owned #ag-quota and #ag-analytics-pane mutations are ignored completely
+  const qChild = h.document.createElement('SPAN');
+  quotaEl.appendChild(qChild);
+  const aChild = h.document.createElement('SPAN');
+  analyticsPane.appendChild(aChild);
+  h.observers[0].trigger([
+    { type: 'childList', target: quotaEl, addedNodes: [qChild], removedNodes: [] },
+    { type: 'childList', target: analyticsPane, addedNodes: [aChild], removedNodes: [] }
+  ]);
+  assert.equal(h.rafs.size, 0);
+  assert.equal(h.timers.size, 0);
+
+  // 3) Fast-reconcile reads assistant innerText once (not 3x) and skips unchanged overlay style writes
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 1);
+  h.flushRafs();
+  assert.equal(assistInnerTextReads, 1);
+  assert.equal(editorInnerTextReads, 0);
+  assert.equal(overlayStyleWrites, 0);
+
+  // 4) Native dark-mode CSS covers body.dark / html.dark / body.theme-dark when modules.theme is disabled
+  const cssText = fs.readFileSync(path.join(ROOT_DIR, 'core', 'styles', '40-prompt-suggestions.css'), 'utf8');
+  for (const cls of ['.ag-prompt-ghost-text', '.ag-prompt-ghost-kbd', '.ag-prompt-ghost-kbd:hover']) {
+    assert.ok(cssText.includes(`:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark) ${cls}`));
+  }
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});

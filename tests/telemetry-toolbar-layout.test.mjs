@@ -983,3 +983,42 @@ test('16-F: subagent-tab-composer is isolated as a dedicated subagent pane inste
   assert.equal(body.querySelectorAll('.ag-live-metrics-pill').length, 1);
   assert.equal(env.doc.getElementById('ag-live-metrics-pill'), mainPill);
 });
+
+test('Loading fallback guards curCid && !m so hasData:false sessions settle to 就绪 and route check discovers panes once', () => {
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const activeCid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const emptyCid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const activePane = createConversationPane({ cid: activeCid });
+  const draftPane = createConversationPane({ cid: '' });
+  body.appendChild(activePane.convView);
+  body.appendChild(draftPane.convView);
+
+  const env = mountTelemetryBundle({ body, cid: activeCid }, { telemetryLayout: 'compact' });
+
+  // 1) Uncached valid cascadeId shows 读取中..., draft pane shows 就绪, and discoverConversationPanes runs once
+  let qsaInputBox = 0;
+  const origDocQsa = env.doc.querySelectorAll.bind(env.doc);
+  env.doc.querySelectorAll = (sel) => {
+    if (String(sel).includes('agentSidePanelInputBox')) qsaInputBox++;
+    return origDocQsa(sel);
+  };
+  env.win.__ag_on_route_change();
+  assert.equal(qsaInputBox, 1, 'checkRouteAndMountMetrics should discover conversation panes once per tick');
+  assert.ok(activePane.inputBox.querySelector('.ag-live-metrics-text').innerHTML.includes('读取中...'));
+  assert.ok(draftPane.inputBox.querySelector('.ag-live-metrics-text').innerHTML.includes('就绪'));
+
+  // 2) Daemon payload with hasData: false settles valid conversation to 就绪 instead of getting stuck on 读取中...
+  env.win.__ag_render_metrics({ cid: activeCid, hasData: false });
+  const activeText = activePane.inputBox.querySelector('.ag-live-metrics-text');
+  assert.ok(activeText.innerHTML.includes('就绪'), 'hasData:false payload must display 就绪');
+  assert.ok(!activeText.innerHTML.includes('读取中...'), 'hasData:false payload must not stay stuck on 读取中...');
+
+  // 3) Switching away and back to a cached hasData:false conversation also stays on 就绪 immediately
+  activePane.convView.setAttribute('data-cascade-id', emptyCid);
+  env.win.__ag_on_route_change();
+  assert.ok(activeText.innerHTML.includes('读取中...'), 'new uncached conversation shows 读取中...');
+  activePane.convView.setAttribute('data-cascade-id', activeCid);
+  env.win.__ag_on_route_change();
+  assert.ok(activeText.innerHTML.includes('就绪'), 'returning to cached hasData:false conversation must show 就绪');
+});

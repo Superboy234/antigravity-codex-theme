@@ -556,3 +556,34 @@ test('20-theme-sync.js supports Swarm iframe host theme mode inheritance and tit
     { color: '#232323', symbolColor: '#FFFFFF' }
   ]);
 });
+
+test('20-theme-sync.js cleans up __ag_sync_preset_fn and __ag_set_host_theme_mode on disable and sparse reload', () => {
+  const h = createRuntimeHarness({ colorScheme: 'light' });
+  h.boot({ enabled: true });
+  const overlayBefore = h.overlayCalls.length;
+  h.boot({ enabled: false });
+  assert.equal(h.sandbox.__ag_sync_preset_fn, null);
+  assert.equal(h.sandbox.__ag_set_host_theme_mode, null);
+  const t0 = h.scheduledTimeouts.length;
+  h.sandbox.localStorage.setItem('theme-mode', 'dark');
+  for (let i = t0; i < h.scheduledTimeouts.length; i++) h.scheduledTimeouts[i].fn();
+  assert.equal(h.docAttrs.get('data-ag-preset'), undefined);
+  assert.equal(h.docAttrs.get('data-ag-theme-mode'), undefined);
+  assert.equal(h.overlayCalls.length, overlayBefore);
+
+  const hSparse = createRuntimeHarness({ colorScheme: 'light' });
+  hSparse.boot({ parts: [PART_HEAD, PART_GUARDS, PART_THEME, PART_TAIL], enabled: true });
+  const overlaySparse = hSparse.overlayCalls.length;
+  hSparse.boot({
+    parts: [PART_HEAD, PART_GUARDS, PART_TAIL],
+    enabled: true,
+    modules: { theme: false, i18n: false, metrics: false, deadlockHealer: true, zoomShortcuts: true }
+  });
+  assert.equal(hSparse.sandbox.__ag_sync_preset_fn, null);
+  assert.equal(hSparse.sandbox.__ag_set_host_theme_mode, null);
+  const t1 = hSparse.scheduledTimeouts.length;
+  hSparse.sandbox.localStorage.setItem('theme-mode', 'dark');
+  for (let i = t1; i < hSparse.scheduledTimeouts.length; i++) hSparse.scheduledTimeouts[i].fn();
+  assert.equal(hSparse.docAttrs.get('data-ag-preset'), undefined);
+  assert.equal(hSparse.overlayCalls.length, overlaySparse);
+});

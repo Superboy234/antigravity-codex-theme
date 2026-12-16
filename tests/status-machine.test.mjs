@@ -277,3 +277,22 @@ test('Offline, real terminal error, and daemon timeout turn red while user cance
   assert.equal(fmtWaitDuration(65), '1m05s');
   assert.equal(isUserCancelError('Cancelled by user'), true);
 });
+
+test('Model retry loadingText without React provider still transitions to amber slow pulse', () => {
+  const snap = computeStatusSnapshot({
+    now: NOW,
+    st: { pendingKind: 'idle' },
+    live: {
+      matched: true,
+      hasProvider: false,
+      loadingText: 'Model unavailable, retrying in 13s (attempt 6/9)',
+      stopBtnActive: true
+    },
+    lastHb: NOW - 1000
+  });
+  assert.equal(snap.visualState, 'slow');
+  assert.equal(snap.isRetrying, true);
+  assert.equal(snap.chipClass, 'is-slow');
+  assert.equal(snap.chipText, '重试连接中');
+  assert.ok(snap.noteHtml.includes('Model unavailable'));
+});

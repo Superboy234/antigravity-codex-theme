@@ -127,6 +127,8 @@
       let activeDlg = null;
       let activeSidebar = null;
       let boundSidebarClick = null;
+      let watchUntil = 0;
+      let lastRenderedSig = '';
 
       const bootUserCfg = boot.userConfig && typeof boot.userConfig === 'object' ? boot.userConfig : {};
       const normalizeLocalFonts = (raw) => {
@@ -729,6 +731,20 @@
         }
       };
 
+      function getRemoteStateSig() {
+        try {
+          return JSON.stringify([
+            uiState.config,
+            uiState.agyStatus,
+            uiState.families,
+            uiState.installedFonts,
+            typeof window.__ag_open_usage_analytics === 'function'
+          ]);
+        } catch {
+          return '';
+        }
+      }
+
       function applyRemoteState(res, flashSaved) {
         if (!res || !res.ok) return;
         if (res.config) {
@@ -762,7 +778,13 @@
           window.__ag_settings_saved_label = flashSaved === 'refreshed' ? 'refreshed' : 'saved';
           window.__ag_settings_saved_until = Date.now() + 1800;
         }
-        renderPane();
+        const nextSig = getRemoteStateSig();
+        const paneEl = document.getElementById('ag-settings-pane');
+        const needsRender =
+          Boolean(flashSaved) || !paneEl || !paneEl.innerHTML || !lastRenderedSig || nextSig !== lastRenderedSig;
+        if (needsRender) {
+          renderPane();
+        }
         syncStatusPoller();
       }
 
@@ -1072,13 +1094,13 @@
         if (hdrIcon) hdrIcon.classList.toggle('ag-s-spin', Boolean(refreshingAll));
         const recheckBtn = document.getElementById('ag-s-recheck-agy');
         if (recheckBtn) {
-          const s = copy();
+          const s = getStrings();
           recheckBtn.disabled = Boolean(refreshingModels);
           recheckBtn.textContent = refreshingModels ? s.agyRechecking : s.agyRecheck;
         }
         const retryBtn = document.getElementById('ag-s-retry-agy');
         if (retryBtn) {
-          const s = copy();
+          const s = getStrings();
           retryBtn.disabled = Boolean(refreshingModels);
           retryBtn.textContent = refreshingModels
             ? s.agyRechecking
@@ -2081,6 +2103,12 @@
         const agyInstallCmd = getAgyInstallCommand();
 
         const prevScroll = pane.scrollTop || window.__ag_settings_scroll_top || 0;
+        const prevHostInput = addingHost ? document.getElementById('ag-s-host-input') : null;
+        const savedHostDraft = prevHostInput && typeof prevHostInput.value === 'string' ? prevHostInput.value : '';
+        const savedHostSelStart =
+          prevHostInput && typeof prevHostInput.selectionStart === 'number' ? prevHostInput.selectionStart : null;
+        const savedHostSelEnd =
+          prevHostInput && typeof prevHostInput.selectionEnd === 'number' ? prevHostInput.selectionEnd : savedHostSelStart;
 
         const chipsHtml =
           (cfg.sshHosts || [])
@@ -2723,12 +2751,19 @@
           })() +
           '</div>';
 
+        lastRenderedSig = getRemoteStateSig();
         if (prevScroll > 0) pane.scrollTop = prevScroll;
 
         if (addingHost) {
           const inp = document.getElementById('ag-s-host-input');
           if (inp) {
+            if (savedHostDraft) inp.value = savedHostDraft;
             inp.focus();
+            if (savedHostDraft && typeof savedHostSelStart === 'number' && typeof inp.setSelectionRange === 'function') {
+              try {
+                inp.setSelectionRange(savedHostSelStart, typeof savedHostSelEnd === 'number' ? savedHostSelEnd : savedHostSelStart);
+              } catch {}
+            }
             inp.addEventListener('keydown', (ev) => {
               if (ev.key === 'Enter') {
                 ev.preventDefault();
@@ -2741,6 +2776,16 @@
                 renderPane();
               }
             });
+          }
+        }
+
+        if (activeFontSlot && typeof pane.querySelector === 'function') {
+          const nextFontTrigger = pane.querySelector('[data-font-trigger="' + activeFontSlot + '"]');
+          if (nextFontTrigger) {
+            activeFontTrigger = nextFontTrigger;
+            if (isPopoverOpen(document.getElementById('ag-settings-font-menu'))) {
+              nextFontTrigger.setAttribute('aria-expanded', 'true');
+            }
           }
         }
 
@@ -2912,14 +2957,14 @@
               if (disposed || !ok) return;
               agyCmdCopied = true;
               const liveBtn = document.getElementById('ag-s-copy-agy-cmd');
-              if (liveBtn) liveBtn.textContent = copy().agyCopied;
+              if (liveBtn) liveBtn.textContent = getStrings().agyCopied;
               if (agyCopyTimer) clearTimeout(agyCopyTimer);
               agyCopyTimer = setTimeout(() => {
                 agyCopyTimer = null;
                 agyCmdCopied = false;
                 if (disposed) return;
                 const btnAfter = document.getElementById('ag-s-copy-agy-cmd');
-                if (btnAfter) btnAfter.textContent = copy().agyCopyCmd;
+                if (btnAfter) btnAfter.textContent = getStrings().agyCopyCmd;
               }, 1600);
             });
             return;
@@ -3201,6 +3246,7 @@
           }
         }
         if (ev.target && ev.target.closest && ev.target.closest('[data-testid="settings-button"]')) {
+          watchUntil = Date.now() + 2000;
           scheduleScan(40);
           if (delayedScanTimer) clearTimeout(delayedScanTimer);
           delayedScanTimer = setTimeout(() => {
@@ -3210,9 +3256,31 @@
         }
       };
 
+      const onSettingsShortcut = (ev) => {
+        if (disposed || activeDlg || !ev || ev.isComposing || ev.altKey) return;
+        if ((ev.metaKey || ev.ctrlKey) && (ev.key === ',' || ev.code === 'Comma')) {
+          watchUntil = Date.now() + 2000;
+          scheduleScan(80);
+          if (delayedScanTimer) clearTimeout(delayedScanTimer);
+          delayedScanTimer = setTimeout(() => {
+            delayedScanTimer = null;
+            if (!disposed) tryMountInSettingsModal();
+          }, 220);
+        }
+      };
+
+      const onRouteChange = () => {
+        if (disposed || activeDlg) return;
+        if (window.location && window.location.search && window.location.search.includes('settingsOpen=true')) {
+          watchUntil = Date.now() + 2000;
+          scheduleScan(40);
+        }
+      };
+
       const observer =
         typeof MutationObserver !== 'undefined'
-          ? new MutationObserver(() => {
+          ? new MutationObserver((records) => {
+              if (disposed) return;
               if (activeDlg) {
                 const navOk = document.getElementById('ag-settings-nav-wrap');
                 const paneOk = document.getElementById('ag-settings-pane');
@@ -3221,11 +3289,42 @@
                 }
                 return;
               }
+              if (scanTimer) return;
               if (
-                window.location.search.includes('settingsOpen=true') ||
-                document.querySelector('[data-testid="settings-sidebar"]')
+                Date.now() < watchUntil ||
+                (window.location && window.location.search && window.location.search.includes('settingsOpen=true'))
               ) {
                 scheduleScan(80);
+                return;
+              }
+              if (!Array.isArray(records)) {
+                if (document.querySelector('[data-testid="settings-sidebar"]')) {
+                  scheduleScan(80);
+                }
+                return;
+              }
+              for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
+                const added = rec && rec.addedNodes;
+                if (!added || added.length === 0) continue;
+                const tgt = rec.target;
+                if (tgt === document.body) {
+                  scheduleScan(80);
+                  return;
+                }
+                const isAppRoot = Boolean(tgt && (tgt.id === 'root' || tgt.id === 'app'));
+                for (let j = 0; j < added.length; j++) {
+                  const node = added[j];
+                  if (!node || node.nodeType !== 1) continue;
+                  if (
+                    isAppRoot ||
+                    (typeof node.matches === 'function' &&
+                      node.matches('[data-testid="settings-sidebar"], .settings-modal-container, [role="dialog"], [data-radix-portal]'))
+                  ) {
+                    scheduleScan(80);
+                    return;
+                  }
+                }
               }
             })
           : null;
@@ -3233,6 +3332,9 @@
         observer.observe(document.body, { childList: true, subtree: true });
       }
       document.addEventListener('click', onDocClick, true);
+      window.addEventListener('keydown', onSettingsShortcut, true);
+      window.addEventListener('popstate', onRouteChange);
+      window.addEventListener('ag-route-change', onRouteChange);
 
       tryMountInSettingsModal();
       if (
@@ -3271,6 +3373,9 @@
           if (agyCopyTimer) clearTimeout(agyCopyTimer);
           if (observer) observer.disconnect();
           document.removeEventListener('click', onDocClick, true);
+          window.removeEventListener('keydown', onSettingsShortcut, true);
+          window.removeEventListener('popstate', onRouteChange);
+          window.removeEventListener('ag-route-change', onRouteChange);
           if (activeSidebar && boundSidebarClick) {
             try { activeSidebar.removeEventListener('click', boundSidebarClick, true); } catch {}
           }

@@ -1583,3 +1583,192 @@ test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and 
     ' || (window.__ag_body_ready === true && !!document.getElementById("ag-codex-theme"))))';
   assert.equal(vm.runInContext(hbExpr, sandbox), true, 'Heartbeat check must return true once disabled teardown ran');
 });
+
+test('75-settings-ui live agy buttons work without copy() ReferenceError and hot-reload renders #ag-s-open-analytics after late mount', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const h = createSettingsUiHarness();
+  const copiedTexts = [];
+  h.sandbox.navigator.clipboard = { writeText: async (txt) => { copiedTexts.push(txt); } };
+  h.mount('1.5.12-agy-live-dom', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true, usageAnalytics: true }
+  });
+  // Before mountUsageAnalytics sets __ag_open_usage_analytics, button is absent on initial render
+  assert.doesNotMatch(h.getPaneHtml(), /id="ag-s-open-analytics"/);
+  h.sandbox.__ag_open_usage_analytics = () => {};
+
+  const origGetById = h.sandbox.document.getElementById;
+  const recheckBtn = { id: 'ag-s-recheck-agy', disabled: false, textContent: '重新检测' };
+  const retryBtn = { id: 'ag-s-retry-agy', disabled: false, textContent: '重试' };
+  const copyBtn = { id: 'ag-s-copy-agy-cmd', disabled: false, textContent: '复制命令' };
+  const liveButtons = new Map([[recheckBtn.id, recheckBtn], [retryBtn.id, retryBtn], [copyBtn.id, copyBtn]]);
+  h.sandbox.document.getElementById = (id) => liveButtons.get(id) || origGetById(id);
+
+  // Even when daemon returns identical config, late __ag_open_usage_analytics must trigger renderPane via lastRenderedSig
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true, usageAnalytics: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  assert.match(h.getPaneHtml(), /id="ag-s-open-analytics"/, 'Late __ag_open_usage_analytics must render #ag-s-open-analytics');
+
+  // Clicking #ag-s-recheck-agy, #ag-s-retry-agy, #ag-s-copy-agy-cmd must not throw ReferenceError
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-recheck-agy');
+  assert.equal(recheckBtn.disabled, true);
+  assert.equal(recheckBtn.textContent, '检测中…');
+  const recheckReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(recheckReq);
+  h.sandbox.__ag_on_settings_state(recheckReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true, usageAnalytics: true } },
+    agyStatus: { available: true, running: false, starting: false, ready: false, warmed: false, activeModel: 'gemini-4-hydrogen-low', errorCode: 'invalid_model', lastError: 'bad model' }
+  });
+  await flushMicrotasks();
+  assert.equal(recheckBtn.disabled, false);
+  assert.equal(recheckBtn.textContent, '重新检测');
+
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  assert.equal(retryBtn.disabled, true);
+  assert.equal(retryBtn.textContent, '检测中…');
+  const retryReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(retryReq);
+  h.sandbox.__ag_on_settings_state(retryReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true, usageAnalytics: true } },
+    agyStatus: { available: true, running: false, starting: false, ready: false, warmed: false, activeModel: 'gemini-4-hydrogen-low', errorCode: 'worker_error', lastError: 'EOF' }
+  });
+  await flushMicrotasks();
+  assert.equal(retryBtn.disabled, false);
+
+  h.clickInPane('#ag-s-copy-agy-cmd');
+  await flushMicrotasks();
+  assert.equal(copiedTexts.length, 1);
+  assert.equal(copyBtn.textContent, '已复制');
+  const copyTimer = [...h.activeTimers.values()].find((t) => t.ms === 1600);
+  assert.ok(copyTimer);
+  h.activeTimers.delete(copyTimer.id);
+  copyTimer.fn();
+  assert.equal(copyBtn.textContent, '复制命令');
+  h.cleanup();
+});
+
+test('75-settings-ui closed-modal MO skips streaming queries, detects shortcut/#root/portal/route, and deduplicates unchanged polls', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const code = ['00-head.js', '75-settings-ui.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))
+    .join('\n');
+
+  const observers = [], docListeners = [], winListeners = [];
+  const timers = new Map();
+  let timerSeq = 1, queryCalls = 0;
+  const headEl = { appendChild() {}, insertBefore() {} };
+  const bodyEl = { nodeType: 1, tagName: 'BODY', classList: { contains: () => false }, style: { removeProperty() {} }, querySelectorAll: () => [] };
+  const fakeDoc = {
+    head: headEl, body: bodyEl, hidden: false,
+    documentElement: { style: { removeProperty() {} }, setAttribute() {}, getAttribute: () => null, removeAttribute() {} },
+    getElementById: () => null,
+    createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '', style: {}, setAttribute() {}, removeAttribute() {}, remove() {} }),
+    getElementsByTagName: (t) => (t === 'head' ? [headEl] : []),
+    querySelector: () => { queryCalls += 1; return null; },
+    querySelectorAll: () => [],
+    addEventListener(type, fn, capture) { docListeners.push({ type, fn, capture: Boolean(capture) }); },
+    removeEventListener(type, fn, capture) {
+      const i = docListeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === Boolean(capture));
+      if (i >= 0) docListeners.splice(i, 1);
+    }
+  };
+  const sandbox = {
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    addEventListener(type, fn, capture) { winListeners.push({ type, fn, capture: Boolean(capture) }); },
+    removeEventListener(type, fn, capture) {
+      const i = winListeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === Boolean(capture));
+      if (i >= 0) winListeners.splice(i, 1);
+    },
+    setInterval: () => 1, clearInterval() {},
+    setTimeout: (fn, ms) => { const id = timerSeq++; timers.set(id, { id, fn, ms }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    requestAnimationFrame: () => 1, document: fakeDoc,
+    MutationObserver: class { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} },
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.12-mo-perf', platform: 'darwin', enabled: true, cssText: '', customCss: '', themeVars: {},
+      i18nDict: {}, modules: { theme: false, i18n: false, metrics: false, promptSuggestions: false },
+      selectors: {}, userConfig: { modules: { theme: false, i18n: false } }, customJs: ''
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+
+  queryCalls = 0;
+  timers.clear();
+  const chatStreamEl = { nodeType: 1, tagName: 'DIV' };
+  const addedSpan = { nodeType: 1, tagName: 'SPAN', matches: () => false };
+  for (let i = 0; i < 30; i++) observers[0].cb([{ target: chatStreamEl, addedNodes: [addedSpan] }]);
+  assert.equal(queryCalls, 0);
+  assert.equal(timers.size, 0);
+
+  const flushTimers = () => { for (const [id, t] of [...timers.entries()]) { timers.delete(id); t.fn(); } };
+  observers[0].cb([{ target: chatStreamEl, addedNodes: [{ nodeType: 1, matches: (s) => s.includes('[data-radix-portal]') }] }]);
+  assert.equal(timers.size, 1);
+  flushTimers();
+  observers[0].cb([{ target: { nodeType: 1, id: 'root' }, addedNodes: [{ nodeType: 1, matches: () => false }] }]);
+  assert.equal(timers.size, 1);
+  flushTimers();
+  const keydown = winListeners.find((l) => l.type === 'keydown');
+  keydown.fn({ key: ',', code: 'Comma', metaKey: true, ctrlKey: false, altKey: false, isComposing: false });
+  assert.ok(timers.size >= 1);
+  flushTimers();
+  sandbox.location.search = '?settingsOpen=true';
+  winListeners.find((l) => l.type === 'ag-route-change').fn();
+  assert.equal(timers.size, 1);
+  flushTimers();
+  for (const fn of sandbox.__ag_cleanup_fns || []) fn();
+  assert.equal(docListeners.length + winListeners.length, 0);
+
+  // Unchanged 1.5s poll skips innerHTML rewrite; real transition preserves SSH host draft
+  const h = createSettingsUiHarness();
+  let pollCb = null;
+  h.sandbox.setInterval = (fn) => { pollCb = fn; return 1; };
+  h.mount('1.5.12-poll-dedupe', { platform: 'darwin', modules: { i18n: true, promptSuggestions: true, metrics: true, sshRemote: true } });
+  const warmingPayload = {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true, metrics: true, sshRemote: true }, sshHosts: [] },
+    agyStatus: { available: true, running: false, starting: true, standby: false, ready: false, warmed: false, activeModel: '' }
+  };
+  h.sandbox.__ag_on_settings_state(h.bindingCalls.find((c) => c.name === '__agGetSettingsState').payload.reqId, warmingPayload);
+  await flushMicrotasks();
+
+  const pane = h.sandbox.document.getElementById('ag-settings-pane');
+  let htmlWrites = 0;
+  const desc = Object.getOwnPropertyDescriptor(pane, 'innerHTML');
+  Object.defineProperty(pane, 'innerHTML', { get: () => desc.get.call(pane), set: (v) => { htmlWrites += 1; desc.set.call(pane, v); } });
+
+  h.bindingCalls.length = 0;
+  pollCb();
+  h.sandbox.__ag_on_settings_state(h.bindingCalls.find((c) => c.name === '__agGetSettingsState').payload.reqId, warmingPayload);
+  await flushMicrotasks();
+  assert.equal(htmlWrites, 0);
+
+  h.clickInPane('#ag-s-add-host');
+  const hostInput = { id: 'ag-s-host-input', value: 'gpu-node-01', selectionStart: 11, selectionEnd: 11, focus() {}, setSelectionRange() {}, addEventListener() {} };
+  const origGet = h.sandbox.document.getElementById;
+  h.sandbox.document.getElementById = (id) => (id === 'ag-s-host-input' ? hostInput : origGet(id));
+  htmlWrites = 0;
+  h.bindingCalls.length = 0;
+  pollCb();
+  h.sandbox.__ag_on_settings_state(h.bindingCalls.find((c) => c.name === '__agGetSettingsState').payload.reqId, {
+    ...warmingPayload,
+    agyStatus: { available: true, running: true, starting: false, standby: false, ready: true, warmed: true, activeModel: 'gemini-4-hydrogen-low' }
+  });
+  await flushMicrotasks();
+  assert.equal(htmlWrites, 1);
+  assert.equal(hostInput.value, 'gpu-node-01');
+  h.cleanup();
+});
