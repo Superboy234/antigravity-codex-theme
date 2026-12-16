@@ -12,8 +12,10 @@ import {
   isSkippedTargetCoolingDown,
   shouldTriggerImmediateTargetDiscovery,
   isColdStartTriggerFile,
+  trimLogFileIfOversized,
   createCdpManager
 } from '../core/daemon/cdp-bridge.mjs';
+import { readRecentLsRetryInfo } from '../core/daemon/ls-log.mjs';
 import {
   createMockCdpServer,
   createMockWebSocketHarness,
@@ -493,7 +495,7 @@ test('createCdpManager enables Target.setDiscoverTargets on host pages and attac
       safeMode: true,
       immediateDiscoveryDelayMs: 8,
       coldStartDiscoveryDelayMs: 5,
-      launchWatchCooldownMs: 25,
+      launchWatchCooldownMs: 80,
       navDebounceMs: 15,
       watchDirImpl: mockWatch.watchDirImpl
     });
@@ -691,7 +693,7 @@ test('createCdpManager ignores foreign apps on fallbackPort (9222) and still tri
         runOnce: false,
         immediateDiscoveryDelayMs: 8,
         coldStartDiscoveryDelayMs: 5,
-        launchWatchCooldownMs: 25,
+        launchWatchCooldownMs: 80,
         navDebounceMs: 15,
         watchDirImpl: mockWatch.watchDirImpl
       });
@@ -830,7 +832,7 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
       runOnce: false,
       immediateDiscoveryDelayMs: 8,
       coldStartDiscoveryDelayMs: 5,
-      launchWatchCooldownMs: 25,
+      launchWatchCooldownMs: 80,
       navDebounceMs: 15,
       watchDirImpl: mockWatch.watchDirImpl
     });
@@ -850,13 +852,13 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
     await waitUntil(() => relaunchProbes === 2, 300);
     assert.equal(relaunchProbes, 2, 'SingletonLock creation must trigger immediate cold-start relaunch probe');
 
-    // Cooldown assertion: immediate DevToolsActivePort event within launchWatchCooldownMs (25ms) is suppressed
+    // Cooldown assertion: immediate DevToolsActivePort event within launchWatchCooldownMs (80ms) is suppressed
     mockWatch.emit('rename', 'DevToolsActivePort', tmpDir);
     await new Promise((r) => setTimeout(r, 7));
     assert.equal(relaunchProbes, 2, 'Events inside launchWatchCooldownMs must be throttled');
 
     // Once cooldown elapses, DevToolsActivePort event triggers a fresh discovery probe
-    const remainingCooldownMs = Math.max(0, 26 - (Date.now() - lockEmittedAt));
+    const remainingCooldownMs = Math.max(0, 85 - (Date.now() - lockEmittedAt));
     if (remainingCooldownMs > 0) {
       await new Promise((r) => setTimeout(r, remainingCooldownMs));
     }
@@ -873,6 +875,285 @@ test('Idle watchDir triggers immediate cold-start probe on SingletonLock/DevTool
     assert.equal(relaunchProbes, 3, 'Closed manager must not react to subsequent file events');
   } finally {
     if (manager) manager.closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createCdpManager preserves OPEN WS on single /json/list timeout, closes vanished targets & removed channels', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-timeout-ch-'));
+  const stablePortFile = path.join(tmpDir, 'DevToolsActivePort-stable');
+  const insidersPortFile = path.join(tmpDir, 'DevToolsActivePort-insiders');
+  const stableServer = createMockCdpServer();
+  const insidersServer = createMockCdpServer();
+  const { port: stablePort } = await stableServer.start();
+  const { port: insidersPort } = await insidersServer.start();
+  fs.writeFileSync(stablePortFile, `${stablePort}\n/devtools/browser/s\n`, 'utf8');
+  fs.writeFileSync(insidersPortFile, `${insidersPort}\n/devtools/browser/i\n`, 'utf8');
+
+  const wsHarness = createMockWebSocketHarness();
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    wsHarness.install();
+    const s1 = { id: 'S1', type: 'page', title: 'AG', url: `https://127.0.0.1:${stablePort}/c/1`, webSocketDebuggerUrl: `ws://127.0.0.1:${stablePort}/devtools/page/S1` };
+    const s2 = { id: 'S2', type: 'page', title: 'AG2', url: `https://127.0.0.1:${stablePort}/c/2`, webSocketDebuggerUrl: `ws://127.0.0.1:${stablePort}/devtools/page/S2` };
+    const i1 = { id: 'I1', type: 'page', title: 'AG-I', url: `https://127.0.0.1:${insidersPort}/c/i`, webSocketDebuggerUrl: `ws://127.0.0.1:${insidersPort}/devtools/page/I1` };
+    stableServer.setTargets([s1, s2]);
+    insidersServer.setTargets([i1]);
+
+    const stableEp = { channel: 'stable', portFile: stablePortFile, fallbackPort: null, channelInstalled: true, conversationsDir: tmpDir, lsLogFile: '' };
+    const insidersEp = { channel: 'insiders', portFile: insidersPortFile, fallbackPort: null, channelInstalled: true, conversationsDir: tmpDir, lsLogFile: '' };
+    let endpoints = [stableEp, insidersEp];
+    let forceBundleChanged = false;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => forceBundleChanged,
+      getState: () => ({
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.5.12-test',
+        activeConfig: { enabled: true, allowedOrigins: ['https://127.0.0.1'], modules: { metrics: false, sshRemote: false, promptSuggestions: false }, endpoints }
+      })
+    };
+
+    manager = createCdpManager({ bundleCtrl, metricsReader: { parseConversationMetrics: () => null }, hasSqlite: () => false, safeMode: true, watchDirImpl: mockWatch.watchDirImpl });
+    await manager.sync();
+    const wsS1 = wsHarness.socketsByUrl.get(s1.webSocketDebuggerUrl);
+    const wsS2 = wsHarness.socketsByUrl.get(s2.webSocketDebuggerUrl);
+    const wsI1 = wsHarness.socketsByUrl.get(i1.webSocketDebuggerUrl);
+
+    // 1. Single /json/list >450ms timeout on stable must NOT kill OPEN sockets
+    forceBundleChanged = true;
+    const heldP = stableServer.holdNextList();
+    const syncP = manager.sync();
+    const release = await heldP;
+    await new Promise((r) => setTimeout(r, 520));
+    release();
+    await syncP;
+    assert.equal(wsS1.readyState, 1);
+    assert.equal(wsS2.readyState, 1);
+
+    // 2. Valid list without s2 + removing insiders channel closes s2 and i1 immediately while keeping s1
+    stableServer.setTargets([s1]);
+    endpoints = [stableEp];
+    await manager.sync();
+    assert.equal(wsS1.readyState, 1);
+    assert.equal(wsS2.readyState, 3);
+    assert.equal(wsI1.readyState, 3);
+  } finally {
+    if (manager) manager.closeAll();
+    wsHarness.restore();
+    stableServer.close();
+    insidersServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('attachTarget cleans up unconfirmed Swarm/page sockets on timeout or open error and checkAndInject avoids unnecessary reinject on unchanged patchVersion', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-lifecycle-v2-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const cdpServer = createMockCdpServer();
+  const { port } = await cdpServer.start();
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const OrigWebSocket = globalThis.WebSocket;
+  const mockWatch = createMockWatchDir();
+  let manager = null;
+
+  try {
+    const attemptsByUrl = new Map();
+    const createdSockets = [];
+    let injectCount = 0;
+    let metricDomEvalCount = 0;
+    let addDocCount = 0;
+    const liveNewDocScripts = new Set();
+    const evalExpressions = [];
+
+    class V2MockWS extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor(url) {
+        super();
+        this.url = url;
+        this.closed = false;
+        this.liveVersion = '1.5.12-v0';
+        this.readyState = V2MockWS.CONNECTING;
+        const n = (attemptsByUrl.get(url) || 0) + 1;
+        attemptsByUrl.set(url, n);
+        this.attempt = n;
+        createdSockets.push(this);
+        // Attempt 1 hangs in CONNECTING (timeout cleanup); Attempt 2 on SW1 throws in open handler (catch cleanup)
+        if (n >= 2) {
+          queueMicrotask(() => {
+            if (this.closed) return;
+            this.readyState = V2MockWS.OPEN;
+            if (n === 2 && url.endsWith('/SW1')) {
+              let reads = 0;
+              Object.defineProperty(this, 'readyState', {
+                configurable: true,
+                get() {
+                  reads += 1;
+                  if (reads === 3) throw new Error('simulated open-handler throw');
+                  return this.closed ? V2MockWS.CLOSED : V2MockWS.OPEN;
+                },
+                set() {}
+              });
+            }
+            this.dispatchEvent(new Event('open'));
+          });
+        }
+      }
+      send(raw) {
+        const msg = JSON.parse(String(raw));
+        if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+          addDocCount += 1;
+          const sid = `doc-${addDocCount}`;
+          setTimeout(() => {
+            if (this.closed) return;
+            liveNewDocScripts.add(sid);
+            this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { identifier: sid } }) }));
+          }, addDocCount === 2 ? 30 : 5);
+          return;
+        }
+        if (msg.method === 'Page.removeScriptToEvaluateOnNewDocument') {
+          liveNewDocScripts.delete(msg.params.identifier);
+          queueMicrotask(() => !this.closed && this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: {} }) })));
+          return;
+        }
+        let result = {};
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = String(msg.params?.expression || '');
+          evalExpressions.push(expr);
+          if (expr.includes('__APP_CONFIG__')) {
+            result = { result: { value: true } };
+          } else if (expr.includes('__ag_patch_version ===')) {
+            const matched = expr.includes(`__ag_patch_version === ${JSON.stringify(this.liveVersion)}`);
+            result = { result: { value: matched } };
+          } else if (expr.includes('__ag_get_watched_cascade_ids')) {
+            metricDomEvalCount += 1;
+            result = { result: { value: [] } };
+          } else if (expr.includes('window.__ag_bundle_ver =')) {
+            injectCount += 1;
+            const m = expr.match(/window\.__ag_bundle_ver = "([^"]+)"/);
+            if (m) this.liveVersion = m[1];
+            result = { result: { value: true } };
+          } else {
+            result = { result: { value: 'light' } };
+          }
+        }
+        queueMicrotask(() => !this.closed && this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) })));
+      }
+      close() {
+        this.closed = true;
+        this.readyState = V2MockWS.CLOSED;
+        queueMicrotask(() => this.dispatchEvent(new Event('close')));
+      }
+    }
+
+    globalThis.WebSocket = V2MockWS;
+    const pageTarget = { id: 'P1', type: 'page', title: 'AG', url: `https://127.0.0.1:${port}/c/1`, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/P1` };
+    const swarmTarget = { id: 'SW1', type: 'iframe', parentId: 'P1', title: 'swarm', url: 'plugin://swarm--board/?t=1', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/SW1` };
+    cdpServer.setTargets([pageTarget, swarmTarget]);
+
+    let patchVer = '1.5.12-v0';
+    let layout = 'compact';
+    let unreadOnly = false;
+    let bundleChanged = false;
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => bundleChanged,
+      updateUserConfig: (patch) => {
+        if (patch.telemetryLayout) {
+          layout = patch.telemetryLayout;
+          patchVer = `1.5.12-${layout}`;
+        }
+        if (patch.activityView && typeof patch.activityView.unreadOnly === 'boolean') {
+          unreadOnly = patch.activityView.unreadOnly;
+        }
+        return { ok: true };
+      },
+      getState: () => ({
+        cachedInjectScript: `window.__ag_bundle_ver = ${JSON.stringify(patchVer)}; window.__ag_unread = ${JSON.stringify(unreadOnly)};`,
+        cachedPatchVersion: patchVer,
+        activeConfig: {
+          enabled: true,
+          telemetryLayout: layout,
+          activityView: { showPriority: true, showPinned: false, showScheduled: false, unreadOnly },
+          allowedOrigins: ['https://127.0.0.1', 'plugin://swarm--'],
+          modules: { metrics: true, sshRemote: false, promptSuggestions: false },
+          endpoints: [{ channel: 'stable', portFile, fallbackPort: null, channelInstalled: true, conversationsDir: tmpDir, lsLogFile: '' }]
+        }
+      })
+    };
+
+    manager = createCdpManager({ bundleCtrl, metricsReader: { parseConversationMetrics: () => null }, hasSqlite: () => true, safeMode: true, attachTimeoutMs: 50, watchDirImpl: mockWatch.watchDirImpl });
+
+    // 1. Both hanging page & Swarm iframe sockets must close & clear zombie entries on attachTimeout (#1a)
+    await manager.sync();
+    assert.equal(createdSockets.length, 2);
+    assert.equal(createdSockets[0].closed, true);
+    assert.equal(createdSockets[1].closed, true, 'Unconfirmed Swarm iframe WS must also be closed on attach timeout');
+
+    // 2. Second sync attaches P1 cleanly; SW1 throws inside open handler -> catch cleans up & closes socket (#1a)
+    await manager.sync();
+    assert.equal(createdSockets.length, 4);
+    const livePageWs = createdSockets[2];
+    assert.equal(livePageWs.readyState, V2MockWS.OPEN);
+    assert.equal(createdSockets[3].closed, true, 'open-handler throw on unconfirmed Swarm iframe must close socket and clear entry');
+
+    // 3. Third sync cleanly attaches SW1 without zombie deadlock
+    bundleChanged = true;
+    await manager.sync();
+    bundleChanged = false;
+    assert.equal(createdSockets.length, 5);
+    const liveSwarmWs = createdSockets[4];
+    assert.equal(liveSwarmWs.readyState, V2MockWS.OPEN);
+    // Stale close from hung socket #1 must not evict live socket #3
+    createdSockets[0].dispatchEvent(new Event('close'));
+    assert.equal(livePageWs.readyState, V2MockWS.OPEN);
+
+    // 3. bundleChanged with UNCHANGED cachedPatchVersion (e.g. activityView/contextLimit) must NOT re-inject UI (#1b)
+    const injectsBeforeSameVer = injectCount;
+    const metricsBeforeSameVer = metricDomEvalCount;
+    bundleChanged = true;
+    await manager.sync();
+    assert.equal(injectCount, injectsBeforeSameVer, 'Unchanged patchVersion on bundleChanged must not trigger full inject');
+    assert.equal(metricDomEvalCount - metricsBeforeSameVer, 1, 'Metrics should still refresh once on bundleChanged');
+
+    // 4. bundleChanged with CHANGED cachedPatchVersion re-injects once and runs syncMetricsForSession(true) only ONCE (#1b)
+    patchVer = '1.5.12-v1';
+    const injectsBeforeNewVer = injectCount;
+    const metricsBeforeNewVer = metricDomEvalCount;
+    await manager.sync();
+    assert.equal(injectCount - injectsBeforeNewVer, 2, 'Page + Swarm iframe should re-inject on patchVersion change');
+    assert.equal(metricDomEvalCount - metricsBeforeNewVer, 1, 'No double syncMetricsForSession(true) after reinject');
+
+    // 5. Concurrent __agUpdateSettings (full change #1 followed by activityView-only #2) keeps 1 doc script & runs full inject
+    evalExpressions.length = 0;
+    livePageWs.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ method: 'Runtime.bindingCalled', params: { name: '__agUpdateSettings', payload: JSON.stringify({ reqId: 'r1', patch: { telemetryLayout: 'detailed' } }) } }) }));
+    livePageWs.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ method: 'Runtime.bindingCalled', params: { name: '__agUpdateSettings', payload: JSON.stringify({ reqId: 'r2', patch: { activityView: { unreadOnly: true } } }) } }) }));
+    await waitUntil(() => evalExpressions.some((e) => e.includes('"r2"')), 500);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(liveNewDocScripts.size, 2, 'Page + Swarm iframe should each retain exactly 1 NewDocument script');
+    assert.ok(evalExpressions.some((e) => e.includes('window.__ag_bundle_ver = "1.5.12-detailed"') && e.includes('window.__ag_unread = true')));
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    cdpServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('trimLogFileIfOversized and readRecentLsRetryInfo bound buffer slices to bytesRead', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bytesread-'));
+  try {
+    const logPath = path.join(tmpDir, 'daemon.log');
+    fs.writeFileSync(logPath, 'line1\n'.repeat(200), 'utf8');
+    assert.equal(trimLogFileIfOversized(logPath, 512, 128), true);
+    assert.ok(fs.readFileSync(logPath, 'utf8').startsWith('[Daemon] Log trimmed at '));
+    const emptyLs = path.join(tmpDir, 'empty.log');
+    fs.writeFileSync(emptyLs, '', 'utf8');
+    assert.equal(readRecentLsRetryInfo(emptyLs, 0), null);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -208,7 +208,7 @@ function readRollup({ trajectoryType, metadata, referenceBlobs, stepsAfter, gene
   for (const row of generations) {
     const p = parseGenMetadataRow(row);
     if (p.maxStepIdx >= 0 && p.maxStepIdx <= dedupCutoffStepIdx) continue;
-    if (!p.ctx && !p.outTok && !p.totDur) continue;
+    if (!p.ctx && !p.outTok && !p.totDur && !p.errCode && !p.errMsg) continue;
     const ms = timestampAt(stepTimes, p.maxStepIdx, createdMs);
     const dayKey = formatLocalDayKey(ms);
     const day = dayAt(ms);
@@ -491,22 +491,22 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   const filteredActiveOwners = new Set();
   const filteredSubagents = new Set();
 
-  // Hourly trend buckets (24 slots for 'today' or rolling '24h')
+  // Hourly trend buckets: 24 slots (00:00..23:00) for 'today', or covering [floorHour(startMs), floorHour(endMs)] for rolling '24h'
   const hourBuckets = [];
   const hourBucketIndex = new Map();
   if (isHourly) {
     const baseHour = new Date(startMs);
     baseHour.setMinutes(0, 0, 0);
-    for (let i = 0; i < 24; i++) {
-      const slotMs = baseHour.getTime() + i * 3600000;
+    const pushHourSlot = (slotMs) => {
       const d = new Date(slotMs);
-      const label = String(d.getHours()).padStart(2, '0') + ':00';
-      const slotKey = formatLocalDayKey(slotMs) + 'T' + String(d.getHours()).padStart(2, '0');
-      hourBucketIndex.set(slotKey, i);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const slotKey = formatLocalDayKey(slotMs) + 'T' + hh;
+      if (hourBucketIndex.has(slotKey)) return;
+      hourBucketIndex.set(slotKey, hourBuckets.length);
       hourBuckets.push({
         key: slotKey,
         hour: d.getHours(),
-        label,
+        label: hh + ':00',
         inTok: 0,
         cacheRead: 0,
         cacheWrite: 0,
@@ -519,6 +519,18 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
         cacheHitRate: 0,
         avgTps: 0
       });
+    };
+    if (range === '24h') {
+      const endHour = new Date(endMs);
+      endHour.setMinutes(0, 0, 0);
+      const endHourMs = endHour.getTime();
+      for (let slotMs = baseHour.getTime(), guard = 0; slotMs <= endHourMs && guard < 26; slotMs += 3600000, guard++) {
+        pushHourSlot(slotMs);
+      }
+    } else {
+      for (let i = 0; i < 24; i++) {
+        pushHourSlot(baseHour.getTime() + i * 3600000);
+      }
     }
   }
 
@@ -639,7 +651,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       if (!inCurrentRange) {
         // If calendar selectedDay lies outside current range, still include its requests in logs
         if (selectedDay && reqDay === selectedDay) {
-          scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+          scopedLogs.push({ req, reqDay, reqBaseModel, sourceId: id, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
         }
         continue;
       }
@@ -693,7 +705,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
       }
 
       if (!selectedDay || reqDay === selectedDay) {
-        scopedLogs.push({ req, reqDay, reqBaseModel, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
+        scopedLogs.push({ req, reqDay, reqBaseModel, sourceId: id, ownerId: ownerId || id, projectId, fallbackTitle, isSubagent });
       }
     }
   }
@@ -820,7 +832,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   const page = Math.min(totalPages, Math.max(1, Number(opts.logPage) || 1));
   const offset = (page - 1) * pageSize;
-  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, ownerId, projectId, fallbackTitle, isSubagent }) => {
+  const logItems = filteredLogs.slice(offset, offset + pageSize).map(({ req, reqDay, reqBaseModel, sourceId, ownerId, projectId, fallbackTitle, isSubagent }) => {
     const inTok = req.inTok || 0;
     const cacheRead = req.cacheRead || 0;
     const cacheWrite = req.cacheWrite || 0;
@@ -829,7 +841,7 @@ function summarize(entries, opts, sqliteAvailable, scanStats) {
     const respTok = req.respTok || 0;
     const ctx = inTok + cacheWrite + cacheRead;
     return {
-      id: ownerId + ':' + req.idx,
+      id: sourceId + ':' + req.idx,
       chatId: ownerId,
       projectId,
       fallbackTitle,

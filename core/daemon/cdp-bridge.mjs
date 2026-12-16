@@ -366,9 +366,11 @@ export function trimLogFileIfOversized(filePath, maxBytes = 256 * 1024, keepByte
     let tail;
     try {
       const buf = Buffer.allocUnsafe(readLen);
-      fs.readSync(fd, buf, 0, readLen, st.size - readLen);
-      const nlIdx = buf.indexOf(0x0a);
-      tail = nlIdx !== -1 && nlIdx + 1 < buf.length ? buf.subarray(nlIdx + 1) : buf;
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+      if (bytesRead <= 0) return false;
+      const slice = buf.subarray(0, bytesRead);
+      const nlIdx = slice.indexOf(0x0a);
+      tail = nlIdx !== -1 && nlIdx + 1 < slice.length ? slice.subarray(nlIdx + 1) : slice;
     } finally {
       fs.closeSync(fd);
     }
@@ -405,6 +407,7 @@ export function createCdpManager({
   frameAttachedCooldownMs = 500,
   launchWatchCooldownMs = 250,
   navDebounceMs = 120,
+  attachTimeoutMs = 6000,
   watchDirImpl = fs.watch
 }) {
   const attachedTargets = new Map();
@@ -413,6 +416,7 @@ export function createCdpManager({
   const targetMetaMap = new Map();
   const targetThemeModes = new Map();
   const idleLaunchWatchers = new Map();
+  const endpointConsecutiveEmpty = new Map();
   const cdpRelaunchCtrl = customRelaunchCtrl || createCdpRelaunchController();
   const sshRemoteCtrl = createSshRemoteController();
   let isSyncing = false;
@@ -423,10 +427,14 @@ export function createCdpManager({
   let fastWatchUntilMs = 0;
   let immediateDiscoveryTimer = null;
   let pendingImmediateDiscovery = false;
+  let coldStartWatchWakePending = false;
   let lastFrameAttachedDiscoveryMs = 0;
   let lastLaunchWatchTriggerMs = 0;
   let closed = false;
   let lastSyncedActivityViewJson = '';
+  let settingsBroadcastSeq = 0;
+  let settingsBroadcastChain = Promise.resolve();
+  let pendingFullSettingsInject = false;
   const TARGET_DISCOVERY_INTERVAL_MS = 12500;
   const FAST_WATCH_INTERVAL_MS = 650;
   const NORMAL_SYNC_INTERVAL_MS = 2500;
@@ -439,6 +447,7 @@ export function createCdpManager({
   const LAUNCH_WATCH_COOLDOWN_MS =
     Number.isFinite(launchWatchCooldownMs) && launchWatchCooldownMs >= 0 ? launchWatchCooldownMs : 250;
   const NAV_DEBOUNCE_MS = Number.isFinite(navDebounceMs) && navDebounceMs >= 0 ? navDebounceMs : 120;
+  const ATTACH_TIMEOUT_MS = Number.isFinite(attachTimeoutMs) && attachTimeoutMs >= 10 ? attachTimeoutMs : 6000;
   const watchDir = typeof watchDirImpl === 'function' ? watchDirImpl : fs.watch;
 
   function clearImmediateDiscoveryTimer() {
@@ -507,6 +516,7 @@ export function createCdpManager({
           const minGapMs = filename ? LAUNCH_WATCH_COOLDOWN_MS : 1500;
           if (nowMs - lastLaunchWatchTriggerMs < minGapMs) return;
           lastLaunchWatchTriggerMs = nowMs;
+          coldStartWatchWakePending = true;
           scheduleImmediateTargetDiscovery(COLD_START_DISCOVERY_DELAY_MS);
         });
         watcher.on('error', () => {
@@ -636,13 +646,17 @@ export function createCdpManager({
 
     return new Promise((resolveAttach) => {
       let settled = false;
+      let attachTimeout = null;
       const finishAttach = (ok) => {
         if (!settled) {
           settled = true;
+          if (attachTimeout) {
+            clearTimeout(attachTimeout);
+            attachTimeout = null;
+          }
           resolveAttach(ok);
         }
       };
-      const attachTimeout = setTimeout(() => finishAttach(false), 3000);
 
       try {
         const ws = new WebSocket(wsUrl);
@@ -650,9 +664,30 @@ export function createCdpManager({
         let activeCascadeIds = [];
         const pushedSessions = new Map();
         let evalScriptId = null;
-        let hostConfirmed = isSwarmIframe;
+        let hostConfirmed = false;
         let currentTargetUrl = target.url || '';
         const pendingCallbacks = new Map();
+
+        const cleanupUnconfirmedSocket = () => {
+          if (hostConfirmed) return;
+          if (attachedTargets.get(target.id)?.ws === ws) {
+            attachedTargets.delete(target.id);
+            targetThemeModes.delete(target.id);
+          }
+          for (const [, cb] of pendingCallbacks) cb(null);
+          pendingCallbacks.clear();
+          try {
+            ws.close();
+          } catch {}
+        };
+
+        attachTimeout = setTimeout(() => {
+          attachTimeout = null;
+          if (settled) return;
+          cleanupUnconfirmedSocket();
+          finishAttach(false);
+        }, ATTACH_TIMEOUT_MS);
+        attachTimeout.unref?.();
 
         const parseCascadeIdList = (raw) => {
           const out = [];
@@ -687,11 +722,18 @@ export function createCdpManager({
               pendingCallbacks.delete(id);
               resolve(null);
             }, 2500);
+            timer.unref?.();
             pendingCallbacks.set(id, (msg) => {
               clearTimeout(timer);
               resolve(msg);
             });
-            ws.send(JSON.stringify({ id, method, params }));
+            try {
+              ws.send(JSON.stringify({ id, method, params }));
+            } catch {
+              clearTimeout(timer);
+              pendingCallbacks.delete(id);
+              resolve(null);
+            }
           });
 
         const buildEffectiveScript = () => {
@@ -725,19 +767,46 @@ export function createCdpManager({
           return { isHost: probe?.result?.result?.value === true, timedOut: false };
         };
 
-        const updateNewDocScript = async () => {
-          if (!hostConfirmed) return;
+        let newDocUpdateInFlight = null;
+        let newDocUpdatePending = false;
+        const runSingleNewDocUpdate = async () => {
+          if (!hostConfirmed || ws.readyState !== WebSocket.OPEN) return;
           const { activeConfig } = bundleCtrl.getState();
           if (evalScriptId) {
-            await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: evalScriptId });
+            const oldId = evalScriptId;
             evalScriptId = null;
+            await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: oldId });
           }
-          if (activeConfig.enabled) {
+          if (activeConfig.enabled && ws.readyState === WebSocket.OPEN) {
             const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: buildEffectiveScript() });
             if (addRes?.result?.identifier) {
-              evalScriptId = addRes.result.identifier;
+              if (ws.readyState === WebSocket.OPEN && bundleCtrl.getState().activeConfig.enabled) {
+                evalScriptId = addRes.result.identifier;
+              } else {
+                await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: addRes.result.identifier });
+              }
             }
           }
+        };
+
+        const updateNewDocScript = async () => {
+          if (!hostConfirmed) return;
+          if (newDocUpdateInFlight) {
+            newDocUpdatePending = true;
+            await newDocUpdateInFlight;
+            return;
+          }
+          newDocUpdateInFlight = (async () => {
+            try {
+              do {
+                newDocUpdatePending = false;
+                await runSingleNewDocUpdate();
+              } while (newDocUpdatePending && hostConfirmed && ws.readyState === WebSocket.OPEN);
+            } finally {
+              newDocUpdateInFlight = null;
+            }
+          })();
+          await newDocUpdateInFlight;
         };
 
         const inject = async () => {
@@ -764,7 +833,7 @@ export function createCdpManager({
           return true;
         };
 
-        const syncMetricsForSession = async (force = false) => {
+        const syncMetricsForSessionInner = async (force = false) => {
           if (isSwarmIframe || !hostConfirmed) return;
           const { activeConfig } = bundleCtrl.getState();
           if (!hasSqlite() || !activeConfig.modules.metrics || !activeConfig.enabled) return;
@@ -867,9 +936,10 @@ export function createCdpManager({
             pushedSessions.set(cid, { hash: sessionKey, pendingActive: nextPendingActive });
           }
         };
+        const syncMetricsForSession = (force = false) => syncMetricsForSessionInner(force).catch(() => {});
 
         const checkAndInject = async () => {
-          if (!hostConfirmed || !checkLockOwnership()) return;
+          if (!hostConfirmed || !checkLockOwnership()) return false;
           try {
             const { activeConfig, cachedPatchVersion } = bundleCtrl.getState();
             const checkRes = await send('Runtime.evaluate', {
@@ -884,18 +954,31 @@ export function createCdpManager({
             if (checkRes?.result?.result?.value !== true) {
               await inject();
               await syncMetricsForSession(true);
+              return true;
             }
-          } catch {}
+            return false;
+          } catch {
+            return false;
+          }
         };
 
         let initialAttachDone = false;
         let navDebounceTimer = null;
 
-        ws.addEventListener('open', async () => {
-          await send('Page.enable');
-          await send('Runtime.enable');
+        const handleWsOpen = async () => {
+          await Promise.all([send('Page.enable'), send('Runtime.enable')]);
+          if (settled || closed || ws.readyState !== WebSocket.OPEN) {
+            cleanupUnconfirmedSocket();
+            finishAttach(false);
+            return;
+          }
 
           const { isHost, timedOut } = await verifyHostTarget();
+          if (settled || closed || ws.readyState !== WebSocket.OPEN) {
+            cleanupUnconfirmedSocket();
+            finishAttach(false);
+            return;
+          }
           if (!isHost) {
             const origin = getTargetOriginKey(currentTargetUrl);
             skippedNonHostTargets.set(
@@ -906,17 +989,14 @@ export function createCdpManager({
                 timedOut
               })
             );
-            try {
-              ws.close();
-            } catch {}
-            clearTimeout(attachTimeout);
+            cleanupUnconfirmedSocket();
             finishAttach(false);
             return;
           }
           skippedNonHostTargets.delete(target.id);
           hostConfirmed = true;
           const entryRef = attachedTargets.get(target.id);
-          if (entryRef) entryRef.hostConfirmed = true;
+          if (entryRef && entryRef.ws === ws) entryRef.hostConfirmed = true;
           hadAttachedTarget = true;
           fastWatchUntilMs = 0;
           if (!isSwarmIframe && typeof cdpRelaunchCtrl.markCdpAttached === 'function') {
@@ -927,17 +1007,19 @@ export function createCdpManager({
             `[Daemon] Attached ${isSwarmIframe ? 'swarm iframe' : 'target'}: ${target.id} (${target.title || 'Untitled'}) [${endpoint.channel}]`
           );
           if (!isSwarmIframe) {
-            await send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
-            await send('Runtime.addBinding', { name: '__agRequestMetrics' });
-            await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
-            await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
-            await send('Runtime.addBinding', { name: '__agRequestActivityPreviews' });
-            await send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' });
-            await send('Runtime.addBinding', { name: '__agGetSettingsState' });
-            await send('Runtime.addBinding', { name: '__agUpdateSettings' });
-            await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
-            await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
-            await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
+            await Promise.all([
+              send('Target.setDiscoverTargets', { discover: true }).catch(() => {}),
+              send('Runtime.addBinding', { name: '__agRequestMetrics' }),
+              send('Runtime.addBinding', { name: '__agSyncHostThemeMode' }),
+              send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' }),
+              send('Runtime.addBinding', { name: '__agRequestActivityPreviews' }),
+              send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' }),
+              send('Runtime.addBinding', { name: '__agGetSettingsState' }),
+              send('Runtime.addBinding', { name: '__agUpdateSettings' }),
+              send('Runtime.addBinding', { name: '__agOpenExternalUrl' }),
+              send('Runtime.addBinding', { name: '__agCheckPluginUpdate' }),
+              send('Runtime.addBinding', { name: '__agApplyPluginUpdate' })
+            ]);
           }
           await updateNewDocScript();
           const ok = await inject();
@@ -953,8 +1035,14 @@ export function createCdpManager({
           }
           await syncMetricsForSession(true);
           initialAttachDone = true;
-          clearTimeout(attachTimeout);
           finishAttach(ok);
+        };
+
+        ws.addEventListener('open', () => {
+          void handleWsOpen().catch(() => {
+            cleanupUnconfirmedSocket();
+            finishAttach(false);
+          });
         });
 
         ws.addEventListener('message', (event) => {
@@ -1386,21 +1474,37 @@ export function createCdpManager({
                   }
                   const patchKeys = Object.keys(patch || {});
                   const isActivityPrefsOnly = patchKeys.length === 1 && patchKeys[0] === 'activityView';
-                  for (const entry of attachedTargets.values()) {
-                    if (!entry.hostConfirmed) continue;
-                    try {
-                      if (entry.updateNewDocScript) await entry.updateNewDocScript();
-                      if (!isActivityPrefsOnly) {
-                        if (entry.inject) await entry.inject();
-                        if (entry.syncMetricsForSession) await entry.syncMetricsForSession(true);
+                  if (!isActivityPrefsOnly) {
+                    pendingFullSettingsInject = true;
+                  }
+                  const mySeq = ++settingsBroadcastSeq;
+                  const runBroadcast = async () => {
+                    const latestCfg = bundleCtrl.getState().activeConfig;
+                    const supersededByNewer = settingsBroadcastSeq > mySeq;
+                    if (!supersededByNewer) {
+                      const needsFullInject = pendingFullSettingsInject || !isActivityPrefsOnly;
+                      pendingFullSettingsInject = false;
+                      await Promise.allSettled(
+                        Array.from(attachedTargets.values()).map(async (entry) => {
+                          if (!entry.hostConfirmed) return;
+                          try {
+                            if (entry.updateNewDocScript) await entry.updateNewDocScript();
+                            if (needsFullInject) {
+                              if (entry.inject) await entry.inject();
+                              if (entry.syncMetricsForSession) await entry.syncMetricsForSession(true);
+                            }
+                          } catch {}
+                        })
+                      );
+                      if (needsFullInject) {
+                        lastSyncedActivityViewJson = JSON.stringify(latestCfg.activityView || {});
+                      } else if (isActivityPrefsOnly) {
+                        await broadcastActivityPrefs(latestCfg.activityView, target.id);
                       }
-                    } catch {}
-                  }
-                  if (isActivityPrefsOnly) {
-                    await broadcastActivityPrefs(activeConfig.activityView, target.id);
-                  } else {
-                    lastSyncedActivityViewJson = JSON.stringify(activeConfig.activityView || {});
-                  }
+                    }
+                  };
+                  settingsBroadcastChain = settingsBroadcastChain.then(runBroadcast, runBroadcast);
+                  await settingsBroadcastChain;
                 }
                 const { activeConfig, cachedPatchVersion } = bundleCtrl.getState();
                 const agyStatus =
@@ -1469,24 +1573,31 @@ export function createCdpManager({
                 if (navDebounceTimer) clearTimeout(navDebounceTimer);
                 navDebounceTimer = setTimeout(() => {
                   navDebounceTimer = null;
-                  checkAndInject();
+                  void checkAndInject().catch(() => {});
                 }, NAV_DEBOUNCE_MS);
+                navDebounceTimer.unref?.();
               }
             }
           } catch {}
         });
 
         const closeHandler = () => {
-          clearTimeout(attachTimeout);
+          if (attachTimeout) {
+            clearTimeout(attachTimeout);
+            attachTimeout = null;
+          }
           if (navDebounceTimer) {
             clearTimeout(navDebounceTimer);
             navDebounceTimer = null;
           }
           for (const [, cb] of pendingCallbacks) cb(null);
           pendingCallbacks.clear();
-          const wasAttached = attachedTargets.delete(target.id);
-          targetThemeModes.delete(target.id);
-          if (wasAttached && hadAttachedTarget && attachedTargets.size === 0 && !runOnce && !superseded) {
+          const isCurrent = attachedTargets.get(target.id)?.ws === ws;
+          if (isCurrent) {
+            attachedTargets.delete(target.id);
+            targetThemeModes.delete(target.id);
+          }
+          if (isCurrent && hadAttachedTarget && attachedTargets.size === 0 && !runOnce && !superseded && !closed) {
             triggerFastWatch(30000);
             syncIdleLaunchWatchers(bundleCtrl.getState().activeConfig);
           }
@@ -1559,20 +1670,32 @@ export function createCdpManager({
         nowMs - lastTargetDiscoveryMs >= TARGET_DISCOVERY_INTERVAL_MS;
 
       if (!shouldDiscoverTargets) {
-        for (const entry of attachedTargets.values()) {
-          if (!entry.hostConfirmed) continue;
-          if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
-          if (entry.syncMetricsForSession) await entry.syncMetricsForSession(false);
-        }
+        await Promise.allSettled(
+          Array.from(attachedTargets.values()).map(async (entry) => {
+            if (!entry.hostConfirmed) return;
+            let didReinject = false;
+            if (shouldHeartbeatCheck && entry.checkAndInject) {
+              didReinject = Boolean(await entry.checkAndInject());
+            }
+            if (!didReinject && entry.syncMetricsForSession) await entry.syncMetricsForSession(false);
+          })
+        );
         return;
       }
 
       lastTargetDiscoveryMs = nowMs;
       clearImmediateDiscoveryTimer();
       pendingImmediateDiscovery = false;
+      const forceRelaunchProbe = coldStartWatchWakePending;
+      coldStartWatchWakePending = false;
       const activeTargetIds = new Set();
       const seenRawTargetIds = new Set();
       const reachableChannels = new Set();
+      const succeededChannels = new Set();
+      const configuredChannels = new Set((activeConfig.endpoints || []).map((ep) => ep?.channel).filter(Boolean));
+      for (const ch of endpointConsecutiveEmpty.keys()) {
+        if (!configuredChannels.has(ch)) endpointConsecutiveEmpty.delete(ch);
+      }
       const fallbackProbedEndpoints = [];
       const pendingPages = [];
       const pendingIframes = [];
@@ -1600,7 +1723,12 @@ export function createCdpManager({
             fallbackBackoffUntil.set(endpoint.fallbackPort, nowMs + 10000);
           }
         }
-        if (targets.length === 0) continue;
+        if (targets.length === 0) {
+          endpointConsecutiveEmpty.set(endpoint.channel, (endpointConsecutiveEmpty.get(endpoint.channel) || 0) + 1);
+          continue;
+        }
+        endpointConsecutiveEmpty.delete(endpoint.channel);
+        succeededChannels.add(endpoint.channel);
         if (!usedFallbackPort) {
           reachableChannels.add(endpoint.channel);
         } else {
@@ -1642,26 +1770,35 @@ export function createCdpManager({
       }
 
       const syncTargetBatch = async (items) => {
-        const attachPromises = [];
+        const tasks = [];
         for (const { page, endpoint } of items) {
           if (!attachedTargets.has(page.id)) {
-            attachPromises.push(attachTarget(page, endpoint));
+            tasks.push(attachTarget(page, endpoint));
           } else {
             const entry = attachedTargets.get(page.id);
             entry.endpoint = endpoint;
             entry.parentId = page.parentId || entry.parentId || null;
             entry.updateTargetUrl?.(page.url);
             if (entry.hostConfirmed) {
-              if (bundleChanged && entry.updateNewDocScript) {
-                await entry.updateNewDocScript();
-              }
-              if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
-              if (entry.syncMetricsForSession) await entry.syncMetricsForSession(bundleChanged);
+              tasks.push(
+                (async () => {
+                  if (bundleChanged && entry.updateNewDocScript) {
+                    await entry.updateNewDocScript();
+                  }
+                  let didReinject = false;
+                  if (shouldHeartbeatCheck && entry.checkAndInject) {
+                    didReinject = Boolean(await entry.checkAndInject());
+                  }
+                  if (!didReinject && entry.syncMetricsForSession) {
+                    await entry.syncMetricsForSession(bundleChanged);
+                  }
+                })()
+              );
             }
           }
         }
-        if (attachPromises.length > 0) {
-          await Promise.allSettled(attachPromises);
+        if (tasks.length > 0) {
+          await Promise.allSettled(tasks);
         }
       };
 
@@ -1672,13 +1809,19 @@ export function createCdpManager({
       }
 
       for (const [id, entry] of attachedTargets.entries()) {
-        if (!activeTargetIds.has(id)) {
-          try {
-            entry.ws.close();
-          } catch {}
-          attachedTargets.delete(id);
-          targetThemeModes.delete(id);
+        if (activeTargetIds.has(id)) continue;
+        const ch = entry.endpoint?.channel || '';
+        const endpointFailedThisTick = !succeededChannels.has(ch);
+        const wsIsOpen = Boolean(entry.ws && entry.ws.readyState === WebSocket.OPEN);
+        const missCount = endpointConsecutiveEmpty.get(ch) || 0;
+        if (configuredChannels.has(ch) && endpointFailedThisTick && wsIsOpen && missCount < 3) {
+          continue;
         }
+        try {
+          entry.ws.close();
+        } catch {}
+        attachedTargets.delete(id);
+        targetThemeModes.delete(id);
       }
 
       const confirmedHostChannels = new Set();
@@ -1697,12 +1840,14 @@ export function createCdpManager({
       }
 
       if (attachedTargets.size === 0) {
-        const relaunched = cdpRelaunchCtrl.maybeAutoRelaunchColdStartWithoutCdp({
+        const relaunched = await cdpRelaunchCtrl.maybeAutoRelaunchColdStartWithoutCdp({
           activeConfig,
           safeMode,
           runOnce,
           rootDir: ROOT_DIR,
-          reachableChannels
+          reachableChannels,
+          idleWatchersActive: idleLaunchWatchers.size > 0,
+          forceProbe: forceRelaunchProbe
         });
         if (relaunched) {
           triggerFastWatch(20000);
@@ -1733,6 +1878,9 @@ export function createCdpManager({
   function closeAll() {
     closed = true;
     pendingImmediateDiscovery = false;
+    coldStartWatchWakePending = false;
+    pendingFullSettingsInject = false;
+    endpointConsecutiveEmpty.clear();
     clearImmediateDiscoveryTimer();
     closeIdleLaunchWatchers();
     if (promptSuggester && typeof promptSuggester.stop === 'function') {

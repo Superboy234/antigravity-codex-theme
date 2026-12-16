@@ -262,9 +262,15 @@ def query_once(cid, prev_sig, start_idx):
     p = os.path.expanduser(f"~/.gemini/antigravity/conversations/{cid}.db")
     if not os.path.isfile(p):
         return {"found": False}
-    st = os.stat(p)
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return {"found": False}
     wp = p + "-wal"
-    wst = os.stat(wp) if os.path.isfile(wp) else None
+    try:
+        wst = os.stat(wp)
+    except FileNotFoundError:
+        wst = None
     sig = f"{int(st.st_mtime * 1000)}:{st.st_size}|" + (
         f"{int(wst.st_mtime * 1000)}:{wst.st_size}" if wst else "0:0"
     )
@@ -273,6 +279,7 @@ def query_once(cid, prev_sig, start_idx):
     uri = "file:" + urllib.parse.quote(p, safe="/:") + "?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=0.5)
     try:
+        con.execute("BEGIN")
         cur = con.cursor()
         cnt, max_idx = cur.execute(
             "SELECT COUNT(*), COALESCE(MAX(idx), -1) FROM gen_metadata"
@@ -490,11 +497,19 @@ export function synthesizeCheckpointPayload(summaryLen) {
   // Field 30 (tag = (30 << 3) | 2 = 242), subfield 5 (tag = (5 << 3) | 2 = 42) of length `len`
   const innerTag = encodeVarintBytes((5 << 3) | 2);
   const innerLen = encodeVarintBytes(len);
-  const innerBody = Buffer.alloc(len);
-  const inner = Buffer.concat([innerTag, innerLen, innerBody]);
+  const innerSize = innerTag.length + innerLen.length + len;
   const outerTag = encodeVarintBytes((30 << 3) | 2);
-  const outerLen = encodeVarintBytes(inner.length);
-  return Buffer.concat([outerTag, outerLen, inner]);
+  const outerLen = encodeVarintBytes(innerSize);
+  const out = Buffer.alloc(outerTag.length + outerLen.length + innerSize);
+  let off = 0;
+  outerTag.copy(out, off);
+  off += outerTag.length;
+  outerLen.copy(out, off);
+  off += outerLen.length;
+  innerTag.copy(out, off);
+  off += innerTag.length;
+  innerLen.copy(out, off);
+  return out;
 }
 
 function decodeEncodedBytes(str, encoding = 'base64') {
@@ -710,6 +725,7 @@ export function createSshRemoteController({
     }
     if (w.closed) return;
     w.closed = true;
+    w.pendingChunks = [];
     if (w.idleTimer) {
       clearTimeout(w.idleTimer);
       w.idleTimer = null;
@@ -769,6 +785,12 @@ export function createSshRemoteController({
 
       if (child.stdout && typeof child.stdout.resume === 'function') child.stdout.resume();
       if (child.stderr && typeof child.stderr.resume === 'function') child.stderr.resume();
+      if (child.stdin && typeof child.stdin.on === 'function') {
+        child.stdin.on('error', () => {
+          terminateChildCleanly(child, killTimeoutMs);
+          done(false);
+        });
+      }
 
       const timer = setTimeout(() => {
         terminateChildCleanly(child, killTimeoutMs);
@@ -817,11 +839,18 @@ export function createSshRemoteController({
       nextReqId: 1,
       activeReq: null,
       queue: [],
+      pendingChunks: [],
       idleTimer: null,
       readyTimer: null,
       resolveReady: null,
       readyPromise: null
     };
+
+    if (child.stdin && typeof child.stdin.on === 'function') {
+      child.stdin.on('error', () => {
+        closeWorker(host, worker);
+      });
+    }
 
     const bumpIdleTimer = () => {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
@@ -881,13 +910,28 @@ export function createSshRemoteController({
       if (typeof worker.readyTimer.unref === 'function') worker.readyTimer.unref();
     });
 
-    let stdoutBuf = '';
     child.stdout.on('data', (chunk) => {
       if (worker.closed || workers.get(host) !== worker) return;
-      stdoutBuf += chunk.toString('utf8');
-      const lines = stdoutBuf.split('\n');
-      stdoutBuf = lines.pop() || '';
-      for (const rawLine of lines) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      let start = 0;
+      let nl = buf.indexOf(0x0a, start);
+      if (nl === -1) {
+        if (buf.length > 0) worker.pendingChunks.push(buf);
+        return;
+      }
+      while (nl !== -1) {
+        if (worker.closed || workers.get(host) !== worker) break;
+        const slice = buf.subarray(start, nl);
+        let rawLine;
+        if (worker.pendingChunks.length === 0) {
+          rawLine = slice.toString('utf8');
+        } else {
+          if (slice.length > 0) worker.pendingChunks.push(slice);
+          rawLine = Buffer.concat(worker.pendingChunks).toString('utf8');
+          worker.pendingChunks = [];
+        }
+        start = nl + 1;
+        nl = buf.indexOf(0x0a, start);
         const line = rawLine.trim();
         if (!line) continue;
         let msg;
@@ -930,6 +974,9 @@ export function createSshRemoteController({
           bumpIdleTimer();
           worker.drainQueue();
         }
+      }
+      if (start < buf.length && !worker.closed && workers.get(host) === worker) {
+        worker.pendingChunks.push(buf.subarray(start));
       }
     });
 
@@ -1025,12 +1072,15 @@ export function createSshRemoteController({
 
       let hitHost = null;
       let hitData = null;
+      let transientError = false;
 
       if (targetHosts.length === 1) {
         const res = await queryRemoteHost(targetHosts[0], cid, prevSig, startIdx);
         if (res?.found) {
           hitHost = targetHosts[0];
           hitData = res;
+        } else if (res?.error) {
+          transientError = true;
         }
       } else {
         const results = await Promise.all(
@@ -1038,6 +1088,7 @@ export function createSshRemoteController({
             try {
               const res = await queryRemoteHost(host, cid, prevSig, startIdx);
               if (res?.found) return { host, res };
+              if (res?.error) transientError = true;
             } catch {}
             return null;
           })
@@ -1050,7 +1101,9 @@ export function createSshRemoteController({
       }
 
       if (!hitHost || !hitData) {
-        notFoundUntil.set(cid, Date.now() + NOT_FOUND_COOLDOWN_MS);
+        if (!transientError) {
+          notFoundUntil.set(cid, Date.now() + NOT_FOUND_COOLDOWN_MS);
+        }
         return;
       }
 
@@ -1062,8 +1115,13 @@ export function createSshRemoteController({
       }
 
       let merged = mergeRemoteSnapshot(prev, hitData);
-      // If remote table was truncated/reset and delta count doesn't match, refetch from 0
-      if (startIdx > 0 && merged.metaStat.cnt > 0 && merged.allGenRows.length !== merged.metaStat.cnt) {
+      // If remote table was truncated/reset and delta count or maxIdx doesn't match, refetch from 0
+      const lastMergedIdx = merged.allGenRows.length > 0 ? merged.allGenRows[merged.allGenRows.length - 1].idx : -1;
+      if (
+        startIdx > 0 &&
+        merged.metaStat.cnt > 0 &&
+        (merged.allGenRows.length !== merged.metaStat.cnt || lastMergedIdx !== merged.metaStat.maxIdx)
+      ) {
         const fullRes = await queryRemoteHost(hitHost, cid, '', 0);
         if (fullRes?.found && !fullRes.unchanged) {
           merged = mergeRemoteSnapshot(null, fullRes);
