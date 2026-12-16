@@ -498,10 +498,6 @@
       let lastGroups = null;
       let snapshotAt = 0;
       let lastModelLabel = '';
-      let lastMainEl = null;
-      let lastMainGroups = null;
-      let lastMainRenderKey = '';
-      let lastMainTitle = '';
       window.__ag_get_quota_snapshot = () => ({
         groups: lastGroups || [],
         fetchedAtMs: snapshotAt,
@@ -578,92 +574,30 @@
         } catch {}
       }
 
-      function tryExtractCloudCodeServiceFromEl(el) {
-        if (!el) return null;
-        const fk = Object.keys(el).find(
-          (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
-        );
-        if (!fk) return null;
-        let f = el[fk];
-        for (let i = 0; f && i < 120; i++, f = f.return) {
-          const v = f.memoizedProps && f.memoizedProps.value;
-          const c = v && v.core;
-          const svc = c && c.cloudCodeService;
-          if (svc && typeof svc.retrieveUserQuotaSummary === 'function') {
-            cachedService = svc;
-            if (!overviewOnly) tapCloudCodeService(svc);
-            return svc;
-          }
-        }
-        return null;
-      }
-
       function findCloudCodeService() {
         if (cachedService && typeof cachedService.retrieveUserQuotaSummary === 'function') {
           if (!overviewOnly) tapCloudCodeService(cachedService);
           return cachedService;
         }
         try {
-          const probed = new Set();
-          const probeWithAncestors = (startEl) => {
-            let cur = startEl;
-            for (let depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 12; depth++) {
-              if (!probed.has(cur)) {
-                probed.add(cur);
-                const svc = tryExtractCloudCodeServiceFromEl(cur);
-                if (svc) return svc;
-              }
-              cur = cur.parentElement;
-            }
-            return null;
-          };
-
-          const anchorSelectors = [
-            '[data-testid="settings-button"]',
-            '[data-testid="conversation-list-sidebar"]',
-            '[data-testid="model-selector-trigger"]',
-            '#root',
-            '#app'
-          ];
-          for (let i = 0; i < anchorSelectors.length; i++) {
-            const anchor = document.querySelector ? document.querySelector(anchorSelectors[i]) : null;
-            if (!anchor) continue;
-            const svc = probeWithAncestors(anchor);
-            if (svc) return svc;
-          }
-
-          // Bounded iterative BFS fallback without querySelectorAll('body *').
-          // Keep `enqueued` separate from `probed` so probed root containers (#root/#app) still expand children.
-          const rootChildren = document.body && document.body.children ? document.body.children : null;
-          if (rootChildren && rootChildren.length > 0) {
-            const enqueued = new Set();
-            const queue = [];
-            for (let i = 0; i < rootChildren.length; i++) {
-              const ch = rootChildren[i];
-              if (ch && !enqueued.has(ch)) {
-                enqueued.add(ch);
-                queue.push(ch);
-              }
-            }
-            let scanned = 0;
-            for (let head = 0; head < queue.length && scanned < 300; head++) {
-              const el = queue[head];
-              if (!el) continue;
-              if (!probed.has(el)) {
-                probed.add(el);
-                scanned++;
-                const svc = tryExtractCloudCodeServiceFromEl(el);
-                if (svc) return svc;
-              }
-              const kids = el.children;
-              if (kids && kids.length > 0 && queue.length < 300) {
-                for (let j = 0; j < kids.length && queue.length < 300; j++) {
-                  const k = kids[j];
-                  if (k && !enqueued.has(k)) {
-                    enqueued.add(k);
-                    queue.push(k);
-                  }
-                }
+          const els = document.querySelectorAll('body *');
+          const limit = Math.min(els.length, 300);
+          for (let n = 0; n < limit; n++) {
+            const el = els[n];
+            if (!el) continue;
+            const fk = Object.keys(el).find(
+              (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+            );
+            if (!fk) continue;
+            let f = el[fk];
+            for (let i = 0; f && i < 120; i++, f = f.return) {
+              const v = f.memoizedProps && f.memoizedProps.value;
+              const c = v && v.core;
+              const svc = c && c.cloudCodeService;
+              if (svc && typeof svc.retrieveUserQuotaSummary === 'function') {
+                cachedService = svc;
+                if (!overviewOnly) tapCloudCodeService(svc);
+                return svc;
               }
             }
           }
@@ -1222,35 +1156,6 @@
         return null;
       }
 
-      function computeQuotaTimeSig(groups, nowMs) {
-        let sig = '';
-        for (let i = 0; i < groups.length; i++) {
-          const g = groups[i];
-          const w = g && g.weekly;
-          const f = g && g.fiveHour;
-          const wm = w && Number.isFinite(w.resetMs) && w.resetMs > 0 ? (w.resetMs - nowMs <= 0 ? -1 : Math.floor((w.resetMs - nowMs) / 60000)) : -2;
-          const fm = f && Number.isFinite(f.resetMs) && f.resetMs > 0 ? (f.resetMs - nowMs <= 0 ? -1 : Math.floor((f.resetMs - nowMs) / 60000)) : -2;
-          sig += wm + ':' + fm + '|';
-        }
-        return sig;
-      }
-
-      function isDescendantOrSelf(ancestor, node) {
-        if (!ancestor || !node) return false;
-        if (ancestor === node) return true;
-        if (typeof ancestor.contains === 'function') {
-          try {
-            return ancestor.contains(node);
-          } catch {}
-        }
-        let cur = node;
-        for (let depth = 0; cur && depth < 64; depth++) {
-          if (cur === ancestor) return true;
-          cur = cur.parentElement || cur.parentNode;
-        }
-        return false;
-      }
-
       function decorateTelemetryTooltip(tt, scopeEl) {
         if (disposed || !PANEL_ON || !tt || !lastGroups || lastGroups.length === 0) return;
         try {
@@ -1270,22 +1175,8 @@
           } else if (foot.parentElement === tt && tt.lastElementChild !== foot) {
             tt.appendChild(foot);
           }
-          const timeSig = computeQuotaTimeSig(lastGroups, nowMs);
-          if (
-            foot.__agQuotaTtGroups === lastGroups &&
-            foot.__agQuotaTtActiveIdx === activeIdx &&
-            foot.__agQuotaTtIsZh === isZh &&
-            foot.__agQuotaTtTimeSig === timeSig &&
-            foot.innerHTML
-          ) {
-            return;
-          }
           const html = buildTelemetryFooterHtml(lastGroups, activeIdx, isZh, nowMs);
           if (foot.innerHTML !== html) foot.innerHTML = html;
-          foot.__agQuotaTtGroups = lastGroups;
-          foot.__agQuotaTtActiveIdx = activeIdx;
-          foot.__agQuotaTtIsZh = isZh;
-          foot.__agQuotaTtTimeSig = timeSig;
         } catch {}
       }
 
@@ -1314,10 +1205,6 @@
       function renderQuota() {
         if (disposed) return;
         if (!lastGroups || lastGroups.length === 0) {
-          lastMainEl = null;
-          lastMainGroups = null;
-          lastMainRenderKey = '';
-          lastMainTitle = '';
           cleanupQuotaDom();
           return;
         }
@@ -1327,10 +1214,6 @@
         lastModelLabel = modelLabel;
         const activeIdx = Math.max(0, matchActiveQuotaGroupIndex(lastGroups, modelLabel));
         if (!lastGroups[activeIdx]) {
-          lastMainEl = null;
-          lastMainGroups = null;
-          lastMainRenderKey = '';
-          lastMainTitle = '';
           cleanupQuotaDom();
           return;
         }
@@ -1338,41 +1221,19 @@
 
         const el = ensureQuotaMount();
         if (!el) return;
-        if (el !== lastMainEl) {
-          lastMainEl = el;
-          lastMainGroups = null;
-          lastMainRenderKey = '';
-          lastMainTitle = '';
-        }
-        if (el.getAttribute('data-style') !== currentStyle) {
-          el.setAttribute('data-style', currentStyle);
-        }
-        if (el.getAttribute('data-ostyle') !== otherStyle) {
-          el.setAttribute('data-ostyle', otherStyle);
-        }
-        const nextTitle = MODULES.usageAnalytics
-          ? isZh
-            ? '点击打开用量与分析'
-            : 'Click to open Usage & Analytics'
-          : isZh
-          ? '点击立即刷新额度'
-          : 'Click to refresh quota';
-        if (nextTitle !== lastMainTitle || el.getAttribute('title') !== nextTitle) {
-          el.setAttribute('title', nextTitle);
-          lastMainTitle = nextTitle;
-        }
-        const timeSig = computeQuotaTimeSig(lastGroups, nowMs);
-        const renderKey =
-          activeIdx + '|' + currentStyle + '|' + otherStyle + '|' + modelLabel + '|' + (isZh ? '1' : '0') + '|' + timeSig;
-        if (lastMainGroups === lastGroups && renderKey === lastMainRenderKey && el.innerHTML) {
-          return;
-        }
-        const nextHtml = buildMainQuotaHtml(lastGroups, activeIdx, currentStyle, otherStyle, modelLabel, isZh, nowMs);
-        if (el.innerHTML !== nextHtml) {
-          el.innerHTML = nextHtml;
-        }
-        lastMainGroups = lastGroups;
-        lastMainRenderKey = renderKey;
+        el.setAttribute('data-style', currentStyle);
+        el.setAttribute('data-ostyle', otherStyle);
+        el.setAttribute(
+          'title',
+          MODULES.usageAnalytics
+            ? isZh
+              ? '点击打开用量与分析'
+              : 'Click to open Usage & Analytics'
+            : isZh
+            ? '点击立即刷新额度'
+            : 'Click to refresh quota'
+        );
+        el.innerHTML = buildMainQuotaHtml(lastGroups, activeIdx, currentStyle, otherStyle, modelLabel, isZh, nowMs);
       }
 
       window.__ag_set_quota_style = (nextStyle) => {
@@ -1498,81 +1359,17 @@
         }
       }
 
-      function isQuotaRelevantMutationBatch(records) {
-        if (!Array.isArray(records) || records.length === 0) return true;
-        if (!lastGroups || lastGroups.length === 0) {
-          return !fetchInFlight && Date.now() - lastFetchAt >= 5000;
-        }
-        let quotaEl = null;
-        if (SIDEBAR_ON) {
-          quotaEl = lastMainEl && lastMainEl.isConnected ? lastMainEl : document.getElementById('ag-quota');
-          if (!quotaEl || !quotaEl.isConnected) return true;
-        }
-        const curModel = readCurrentModelLabel();
-        if (curModel && curModel !== lastModelLabel) return true;
-
-        const quotaParent = quotaEl ? quotaEl.parentElement : null;
-        const metricsTt = PANEL_ON ? document.getElementById('ag-live-metrics-tooltip') : null;
-        const modelTrigger = document.querySelector ? document.querySelector('[data-testid="model-selector-trigger"]') : null;
-
-        for (let i = 0; i < records.length; i++) {
-          const r = records[i];
-          if (!r) continue;
-          const t = r.target;
-          if (!t) return true;
-          if (quotaEl && isDescendantOrSelf(quotaEl, t)) continue;
-          if (metricsTt && isDescendantOrSelf(metricsTt, t)) {
-            const foot = metricsTt.querySelector ? metricsTt.querySelector('.ag-quota-tt') : null;
-            if (foot && isDescendantOrSelf(foot, t)) continue;
-            return true;
-          }
-          if (t === document.body) {
-            const added = r.addedNodes;
-            if (added && added.length > 0) {
-              for (let j = 0; j < added.length; j++) {
-                const n = added[j];
-                if (!n || n.nodeType !== 1) continue;
-                if (n.id === 'ag-live-metrics-tooltip') return true;
-                if (quotaParent && isDescendantOrSelf(n, quotaParent)) return true;
-              }
-            }
-            const removed = r.removedNodes;
-            if (removed && removed.length > 0 && quotaParent) {
-              for (let j = 0; j < removed.length; j++) {
-                if (isDescendantOrSelf(removed[j], quotaParent)) return true;
-              }
-            }
-            continue;
-          }
-          if (
-            quotaParent &&
-            (t === quotaParent || isDescendantOrSelf(quotaParent, t) || isDescendantOrSelf(t, quotaParent))
-          ) {
-            return true;
-          }
-          if (modelTrigger && (t === modelTrigger || isDescendantOrSelf(modelTrigger, t))) {
-            return true;
-          }
-        }
-        return false;
-      }
-
       function scheduleObsCheck() {
         if (disposed || obsTimer) return;
-        let done = false;
-        const tid = setTimeout(() => {
-          done = true;
+        obsTimer = setTimeout(() => {
           obsTimer = null;
           checkDomAndModel();
         }, 250);
-        if (!done) obsTimer = tid;
       }
 
       const observer =
         typeof MutationObserver !== 'undefined'
-          ? new MutationObserver((records) => {
-              if (disposed || document.hidden) return;
-              if (!isQuotaRelevantMutationBatch(records)) return;
+          ? new MutationObserver(() => {
               scheduleObsCheck();
             })
           : null;

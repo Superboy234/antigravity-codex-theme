@@ -206,6 +206,36 @@
       'Queues after the turn': '当前轮次结束后排队发送',
       'On empty prompt, sends next in queue': '输入框为空时发送队列中的下一条'
     };
+    const RE_ATTACH_UP_TO_FILES = /^You can attach up to (\d+) files? per message\.?$/i;
+    const RE_FILE_EXCEEDS_UPLOAD = /^This file exceeds the ([^\r\n]{1,32}) upload limit\.?$/i;
+    const RE_COMBINED_EXCEEDS = /^Combined attachments can['’]t exceed ([^\r\n]{1,32}) per message\.?$/i;
+    const RE_FOLDER_EXCEEDS_FILES = /^The folder "([^\r\n]{1,120})" exceeds the (\d+) file upload limit\.?$/i;
+    const RE_FOLDER_EXCEEDS_SIZE = /^The folder "([^\r\n]{1,120})" exceeds the ([^\r\n]{1,32}) upload limit\.?$/i;
+    const RE_FOLDER_NESTED_DEEPER = /^The folder "([^\r\n]{1,120})" is nested deeper than (\d+) levels?\.?$/i;
+    const RE_DIRECT_UPLOAD_LIMITS =
+      /^Direct upload limits:\s*up to (\d+) files? and ([^\r\n]{1,32}) per message, or (\d+) files? per folder\.?$/i;
+    const RE_FOUND_ON_COMPUTER = /^Found ([^\r\n]{1,160}) on this computer\.?$/;
+    const RE_IMPORT_RULES_COUNT = /^(\d+)\s+rule items? from selected apps$/i;
+    const RE_IMPORT_SKILLS_MCP_COUNT =
+      /^(\d+)\s+(?:skill, MCP server, or tool|skills, MCP servers, and tools) from selected apps$/i;
+    const RE_IMPORT_SESSIONS_COUNT = /^(\d+)\s+recent local sessions? from the last 30 days$/i;
+    const RE_ITEMS_SELECTED = /^(\d+)\s+items? selected$/i;
+    const RE_IMPORTED_N_ITEMS = /^Imported (\d+) items? into Antigravity\.?$/i;
+    const RE_CHATS_ALREADY_IMPORTED =
+      /^(\d+)\s+chats? (?:was|were) already imported and (?:was|were) skipped\.?$/i;
+    const RE_ROOT_ITEMS_READY_IMPORT = /^([^\r\n]{1,120})\s*·\s*(\d+)\s+items? ready to import$/i;
+    const RE_PLUGINS_ENV = /^Plugins environment:\s*([^\r\n]{1,80}?)(?:\s+(\(Offline\)))?$/;
+    const RE_ENV_OFFLINE_OR_UNAVAIL = /^([^\r\n]{1,80})\s+is\s+(offline|unavailable)\.?$/i;
+    const RE_SWITCH_TO_ENV = /^Switch to\s+([^\r\n]{1,80})$/;
+    const RE_TAKE_CONTROL_OF = /^Take control of\s+([^\r\n]{1,100})$/;
+    const RE_BLOCKED_BY_ORG_POLICY = /^([^\r\n]{1,100})\s+blocked by organization policy$/i;
+    const RE_REORDER_MSG = /^Reorder:\s*([^\r\n]{1,160})$/;
+    const RE_HOOK_TOOLS_LIST = /^Tools:\s*([^\r\n]{1,200})$/;
+    const RE_PERM_COMMAND = /^Command:\s*([^\r\n]{1,200})$/;
+    const RE_SETTINGS_TITLE_BAR = /^Settings\s*-\s*([^\r\n]{1,80})$/;
+    const RE_SIGN_IN_FROM_PANEL = /^Sign in from the ([^\r\n]{1,60}) panel\.?$/;
+    const RE_SIGN_IN_TO_USE = /^Sign in to use ([^\r\n!]{1,60})!$/;
+    const RE_OPEN_NAMED_PANEL = /^Open ([^\r\n]{1,60}) panel$/;
     const RE_RESTART_TO_APPLY = /^Changes take effect after (?:restarting|relaunching)\s+(.+?)\.?$/i;
     const RE_UNTIL_TOMORROW = /^Until Tomorrow,\s*(.+?)\.?$/i;
     const RE_WINDOW_MINIMIZED = /^(.+?)\s+is minimized$/;
@@ -547,7 +577,8 @@
       'Verified', 'A personal skill named', 'already exists. Replace it with the selected folder?',
       'Replace', 'Queued', 'Accurate', 'Skip', 'Configure', 'Global', 'Key', 'Value', 'Scope',
       'Repo', 'Status', 'Name', 'Tomorrow', 'Rewind to before', 'Rewind', 'Thinking', 'Update',
-      'Before', 'After', 'Admin', 'Member', 'Accept', 'Decline', 'Review', 'comment', 's'
+      'Before', 'After', 'Admin', 'Member', 'Accept', 'Decline', 'Review', 'comment', 's',
+      'Yes', 'Apps', 'Table', 'Reorder', 'Details', 'Arguments', 'Runs', 'Sources'
     ]);
 
     function resolveContextualDictTranslation(trimmed, contextEl, baseVal, isAttr) {
@@ -591,6 +622,21 @@
         ) {
           const mMin = trimmed.match(RE_WINDOW_MINIMIZED);
           if (mMin) return mMin[1].trim() + ' 已最小化';
+        }
+        if (baseVal === undefined) {
+          if (
+            RE_ENV_OFFLINE_OR_UNAVAIL.test(trimmed) &&
+            contextEl.closest('[data-testid="customizations-loading-state"], [data-testid="customizations-offline-state"]')
+          ) {
+            const mEnvState = trimmed.match(RE_ENV_OFFLINE_OR_UNAVAIL);
+            if (mEnvState) {
+              return mEnvState[1].trim() + (mEnvState[2].toLowerCase() === 'offline' ? ' 已离线。' : ' 不可用。');
+            }
+          }
+          if (trimmed.startsWith('Switch to ') && contextEl.closest('[data-testid="customizations-offline-switch-button"]')) {
+            const mSwitchEnv = trimmed.match(RE_SWITCH_TO_ENV);
+            if (mSwitchEnv) return '切换到 ' + mSwitchEnv[1].trim();
+          }
         }
         if (inSuppressScope && contextEl.closest('[data-testid="rewind-request-step"]')) {
           if (isAttr && !isTruncatedTooltipMirror && contextEl.closest('button')) return baseVal;
@@ -666,7 +712,17 @@
       if (
         trimmed === 'Manage' &&
         baseVal === undefined &&
-        contextEl.closest('[data-testid="composer-connectors-manage"], [data-testid="computer-stop-all-notice-manage"]')
+        (contextEl.closest(
+          '[data-testid="composer-connectors-manage"], [data-testid="computer-stop-all-notice-manage"], [data-testid="browser-site-data-manage-button"]'
+        ) ||
+          (contextEl.closest('button') &&
+            contextEl.closest('[role="dialog"]') &&
+            /Your plan|当前套餐|当前方案/i.test(
+              (contextEl.closest('button').parentElement &&
+                contextEl.closest('button').parentElement.parentElement &&
+                contextEl.closest('button').parentElement.parentElement.textContent) ||
+                ''
+            )))
       ) {
         return '管理';
       }
@@ -727,7 +783,11 @@
         }
         if (trimmed === 'Replace') return '替换';
       }
-      if (trimmed === 'Queued' && baseVal === undefined && contextEl.closest('[data-testid="session-delivery-chip"]')) {
+      if (
+        trimmed === 'Queued' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="session-delivery-chip"], [data-testid="sidebar-agent-thread-mention-badge"]')
+      ) {
         return '排队中';
       }
       if ((trimmed === 'Accurate' || trimmed === 'Skip') && baseVal === undefined && contextEl.closest('[data-testid="voice-call-feedback"]')) {
@@ -819,6 +879,35 @@
         ) {
           return '';
         }
+      }
+      if (trimmed === 'Yes' && baseVal === undefined && contextEl.closest('[data-testid="home-migrate-card-yes"]')) {
+        return '是';
+      }
+      if (trimmed === 'Apps' && baseVal === undefined && contextEl.closest('[data-testid="settings-import-section"]')) {
+        return '应用';
+      }
+      if (trimmed === 'Table' && baseVal === undefined && contextEl.closest('[data-testid="markdown-table-modal"]')) {
+        return '表格';
+      }
+      if (trimmed === 'Reorder' && baseVal === undefined && contextEl.closest('[data-testid="queued-messages-list"]')) {
+        return '调整顺序';
+      }
+      if (
+        trimmed === 'Details' &&
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="permission-mcp-server-header"], [data-testid="permission-tool-summary"], [data-testid="permission-details-toggle"]')
+      ) {
+        return '详情';
+      }
+      if (
+        baseVal === undefined &&
+        contextEl.closest('[data-testid="automation-raw-args"], [data-testid="automation-raw-args-text"]')
+      ) {
+        if (trimmed === 'Arguments') return '参数';
+        if (trimmed === 'Runs') return '运行记录';
+      }
+      if (trimmed === 'Sources' && baseVal === undefined && contextEl.closest('[data-testid="thinking-collapsible-content"]')) {
+        return '参考来源';
       }
       return baseVal;
     }
@@ -950,6 +1039,16 @@
         if (mInvites) return replaceTrimmed(raw, trimmed, mInvites[1] + ' 个邀请');
         const mProjInvites = trimmed.match(RE_N_PROJECT_INVITATIONS);
         if (mProjInvites) return replaceTrimmed(raw, trimmed, mProjInvites[1] + ' 个项目邀请');
+        const mImpRules = trimmed.match(RE_IMPORT_RULES_COUNT);
+        if (mImpRules) return replaceTrimmed(raw, trimmed, '来自所选应用的 ' + mImpRules[1] + ' 条规则');
+        const mImpSkills = trimmed.match(RE_IMPORT_SKILLS_MCP_COUNT);
+        if (mImpSkills) return replaceTrimmed(raw, trimmed, '来自所选应用的 ' + mImpSkills[1] + ' 项技能、MCP 服务器与工具');
+        const mImpSess = trimmed.match(RE_IMPORT_SESSIONS_COUNT);
+        if (mImpSess) return replaceTrimmed(raw, trimmed, '过去 30 天内的 ' + mImpSess[1] + ' 个本地会话');
+        const mItemsSel = trimmed.match(RE_ITEMS_SELECTED);
+        if (mItemsSel) return replaceTrimmed(raw, trimmed, '已选择 ' + mItemsSel[1] + ' 项');
+        const mChatsSkip = trimmed.match(RE_CHATS_ALREADY_IMPORTED);
+        if (mChatsSkip) return replaceTrimmed(raw, trimmed, '已有 ' + mChatsSkip[1] + ' 个会话导入过，已自动跳过。');
         return null;
       }
 
@@ -970,6 +1069,18 @@
           const covZh = covRaw ? lookupRawDict(covRaw) || covRaw : '';
           const prefix = covZh ? covZh + ' · ' : '· ';
           return replaceTrimmed(raw, trimmed, prefix + '过期时间：' + mBankExp[2].trim() + '（剩余 ' + mBankExp[3] + ' 天）');
+        }
+      }
+      if (trimmed.includes('ready to import')) {
+        const mReadyImp = trimmed.match(RE_ROOT_ITEMS_READY_IMPORT);
+        if (mReadyImp) {
+          return replaceTrimmed(raw, trimmed, mReadyImp[1].trim() + ' · ' + mReadyImp[2] + ' 项可导入');
+        }
+      }
+      if (trimmed.includes('blocked by organization policy')) {
+        const mOrgBlock = trimmed.match(RE_BLOCKED_BY_ORG_POLICY);
+        if (mOrgBlock) {
+          return replaceTrimmed(raw, trimmed, mOrgBlock[1].trim() + ' 已被组织策略阻止');
         }
       }
       if (c0 === 183) {
@@ -1031,10 +1142,31 @@
         if (mCloudProj) {
           return replaceTrimmed(raw, trimmed, (mCloudProj[1] === 'Cloud' ? '云端' : '远程') + '项目 (' + mCloudProj[2].trim() + ')');
         }
+        const mCombExceed = trimmed.match(RE_COMBINED_EXCEEDS);
+        if (mCombExceed) {
+          return replaceTrimmed(raw, trimmed, '单条消息的附件总大小不能超过 ' + mCombExceed[1].trim() + '。');
+        }
+        const mPermCmd = trimmed.match(RE_PERM_COMMAND);
+        if (mPermCmd && contextEl && contextEl.closest && contextEl.closest('[data-testid="permission-details-toggle"]')) {
+          return replaceTrimmed(raw, trimmed, '命令：' + mPermCmd[1].trim());
+        }
       } else if (firstUpper === 'S') {
         const mSignInSurf = trimmed.match(RE_SIGN_IN_SURFACE);
         if (mSignInSurf) {
           return replaceTrimmed(raw, trimmed, '登录 ' + mSignInSurf[1].trim() + '（' + (mSignInSurf[2] === 'Cloud' ? '云端' : '远程') + '）');
+        }
+        const mSignInPanel = trimmed.match(RE_SIGN_IN_FROM_PANEL);
+        if (mSignInPanel) {
+          return replaceTrimmed(raw, trimmed, '请从 ' + mSignInPanel[1].trim() + ' 面板登录。');
+        }
+        const mSignInUse = trimmed.match(RE_SIGN_IN_TO_USE);
+        if (mSignInUse) {
+          return replaceTrimmed(raw, trimmed, '登录后即可使用 ' + mSignInUse[1].trim() + '！');
+        }
+        const mSettingsBar = trimmed.match(RE_SETTINGS_TITLE_BAR);
+        if (mSettingsBar && contextEl && contextEl.closest && contextEl.closest('[data-testid="settings-title-bar-text"]')) {
+          const secRaw = mSettingsBar[1].trim();
+          return replaceTrimmed(raw, trimmed, '系统设置 - ' + (lookupRawDict(secRaw) || secRaw));
         }
         const mSeeAll = trimmed.match(RE_SEE_ALL);
         if (mSeeAll) return replaceTrimmed(raw, trimmed, '查看全部 (' + mSeeAll[1] + ')');
@@ -1072,6 +1204,12 @@
         const activeSearch = translateEphemeralActive(trimmed, contextEl);
         if (activeSearch) return replaceTrimmed(raw, trimmed, activeSearch);
       } else if (firstUpper === 'P') {
+        const mPluginsEnv = trimmed.match(RE_PLUGINS_ENV);
+        if (mPluginsEnv) {
+          const envRaw = mPluginsEnv[1].trim();
+          const envZh = lookupRawDict(envRaw) || envRaw;
+          return replaceTrimmed(raw, trimmed, '插件运行环境：' + envZh + (mPluginsEnv[2] ? '（离线）' : ''));
+        }
         const mProceedPlan = trimmed.match(RE_PROCEED_PLAN_COMMENTS);
         if (mProceedPlan) {
           return replaceTrimmed(raw, trimmed, '继续执行实施计划并附带 ' + mProceedPlan[1] + ' 条评论');
@@ -1113,6 +1251,31 @@
       } else if (firstUpper === 'T') {
         const mEffortFor = trimmed.match(RE_THINKING_EFFORT_FOR);
         if (mEffortFor) return replaceTrimmed(raw, trimmed, mEffortFor[1].trim() + ' 的思考强度');
+        const mTakeCtrl = trimmed.match(RE_TAKE_CONTROL_OF);
+        if (mTakeCtrl) return replaceTrimmed(raw, trimmed, '接管控制：' + mTakeCtrl[1].trim());
+        const mFileExceed = trimmed.match(RE_FILE_EXCEEDS_UPLOAD);
+        if (mFileExceed) return replaceTrimmed(raw, trimmed, '此文件超出 ' + mFileExceed[1].trim() + ' 上传限制。');
+        const mFolderFiles = trimmed.match(RE_FOLDER_EXCEEDS_FILES);
+        if (mFolderFiles) {
+          return replaceTrimmed(raw, trimmed, '文件夹“' + mFolderFiles[1] + '”超出 ' + mFolderFiles[2] + ' 个文件的上传上限。');
+        }
+        const mFolderSize = trimmed.match(RE_FOLDER_EXCEEDS_SIZE);
+        if (mFolderSize) {
+          return replaceTrimmed(raw, trimmed, '文件夹“' + mFolderSize[1] + '”超出 ' + mFolderSize[2].trim() + ' 上传限制。');
+        }
+        const mFolderDepth = trimmed.match(RE_FOLDER_NESTED_DEEPER);
+        if (mFolderDepth) {
+          return replaceTrimmed(raw, trimmed, '文件夹“' + mFolderDepth[1] + '”的嵌套层级超过 ' + mFolderDepth[2] + ' 层。');
+        }
+        const mHookTools = trimmed.match(RE_HOOK_TOOLS_LIST);
+        if (
+          mHookTools &&
+          contextEl &&
+          contextEl.closest &&
+          contextEl.closest('[data-testid="customization-hooks-badge"], [data-testid="plugin-hooks-caution-list"]')
+        ) {
+          return replaceTrimmed(raw, trimmed, '工具：' + mHookTools[1].trim());
+        }
         const mThought = trimmed.match(RE_THOUGHT_FOR);
         if (mThought) return replaceTrimmed(raw, trimmed, '已思考 ' + mThought[1]);
         const mThinking = trimmed.match(RE_THINKING_FOR);
@@ -1136,9 +1299,18 @@
         const mQuotaT = translateQuotaExhaustedZh(trimmed);
         if (mQuotaT) return replaceTrimmed(raw, trimmed, mQuotaT);
       } else if (firstUpper === 'F') {
+        const mFoundComp = trimmed.match(RE_FOUND_ON_COMPUTER);
+        if (mFoundComp) {
+          return replaceTrimmed(raw, trimmed, '在本机检测到 ' + mFoundComp[1].trim() + '。');
+        }
         const mSwarmFrom = trimmed.match(RE_SWARM_FROM);
         if (mSwarmFrom && (isSwarmFrame || mSwarmFrom[1].startsWith('@'))) {
           return replaceTrimmed(raw, trimmed, '来自 ' + mSwarmFrom[1]);
+        }
+      } else if (firstUpper === 'I') {
+        const mImpDone = trimmed.match(RE_IMPORTED_N_ITEMS);
+        if (mImpDone) {
+          return replaceTrimmed(raw, trimmed, '已将 ' + mImpDone[1] + ' 项内容导入 Antigravity。');
         }
       } else if (firstUpper === 'N') {
         const mNoConn = trimmed.match(RE_NO_CONNECTORS_MATCH);
@@ -1179,6 +1351,10 @@
           const wsZh = wsRaw === 'Workspace' ? '工作区' : lookupRawDict(wsRaw) || wsRaw;
           return replaceTrimmed(raw, trimmed, '在 ' + wsZh + ' 中打开');
         }
+        const mOpenPanel = trimmed.match(RE_OPEN_NAMED_PANEL);
+        if (mOpenPanel && contextEl && contextEl.closest && contextEl.closest('button')) {
+          return replaceTrimmed(raw, trimmed, '打开 ' + mOpenPanel[1].trim() + ' 面板');
+        }
       } else if (firstUpper === 'G') {
         const mGoBoard = trimmed.match(RE_SWARM_GOTO_SEQ);
         if (mGoBoard) return replaceTrimmed(raw, trimmed, '跳转到看板中的 #' + mGoBoard[1]);
@@ -1194,6 +1370,10 @@
           if (mLoadEarlier) return replaceTrimmed(raw, trimmed, '正在加载更早的发言…（还有 ' + mLoadEarlier[1] + ' 条更早）');
         }
         if (firstUpper === 'R') {
+          const mReorderMsg = trimmed.match(RE_REORDER_MSG);
+          if (mReorderMsg) {
+            return replaceTrimmed(raw, trimmed, '调整顺序：' + mReorderMsg[1].trim());
+          }
           const mBankRedeem = trimmed.match(RE_BANKED_REDEEMED);
           if (mBankRedeem) {
             const rLabel = mBankRedeem[1].trim();
@@ -1257,6 +1437,14 @@
           }
         }
       } else if (firstUpper === 'D') {
+        const mDirectLimits = trimmed.match(RE_DIRECT_UPLOAD_LIMITS);
+        if (mDirectLimits) {
+          return replaceTrimmed(
+            raw,
+            trimmed,
+            '直接上传限制：每条消息最多 ' + mDirectLimits[1] + ' 个文件且总计 ' + mDirectLimits[2].trim() + '，或每个文件夹最多 ' + mDirectLimits[3] + ' 个文件。'
+          );
+        }
         const mDeclineInv = trimmed.match(RE_INVITE_ACTION_TO);
         if (mDeclineInv) {
           return replaceTrimmed(raw, trimmed, '拒绝对 ' + mDeclineInv[2].trim() + ' 的邀请');
@@ -1323,6 +1511,10 @@
           return replaceTrimmed(raw, trimmed, '正在打包 ' + mZip[1] + '…');
         }
       } else if (firstUpper === 'Y') {
+        const mAttachUpTo = trimmed.match(RE_ATTACH_UP_TO_FILES);
+        if (mAttachUpTo) {
+          return replaceTrimmed(raw, trimmed, '每条消息最多可附加 ' + mAttachUpTo[1] + ' 个文件。');
+        }
         const mUpdInt = trimmed.match(RE_UPDATE_INTERRUPT_CONVS);
         if (mUpdInt) {
           return replaceTrimmed(

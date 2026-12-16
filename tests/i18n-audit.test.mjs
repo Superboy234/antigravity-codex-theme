@@ -304,7 +304,15 @@ test('core/i18n.json has zero case-insensitive duplicates, zero identity keys, a
     'Admin',
     'Member',
     'Accept',
-    'Decline'
+    'Decline',
+    'Yes',
+    'Apps',
+    'Table',
+    'Reorder',
+    'Details',
+    'Arguments',
+    'Runs',
+    'Sources'
   ];
   for (const w of scopedShortWords) {
     assert.equal(
@@ -1640,6 +1648,168 @@ test('60-i18n-engine handles Antigravity 2.40.0 dynamic templates, split comment
     assert.equal(splitSubmitBase.nodeValue, 'Submit comment');
     assert.equal(splitSubmitPlural.nodeValue, 's', 'Empty-translated plural "s" node must restore on ENABLED: false');
     assert.equal(splitReviewPlural.nodeValue, 's');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('60-i18n-engine handles Antigravity 2.41.1 dynamic templates and data-testid-scoped labels without leaking into unscoped text', () => {
+  const dynamicCases = [
+    ['You can attach up to 1 file per message.', '每条消息最多可附加 1 个文件。'],
+    ['You can attach up to 10 files per message.', '每条消息最多可附加 10 个文件。'],
+    ['This file exceeds the 25 MB upload limit.', '此文件超出 25 MB 上传限制。'],
+    ["Combined attachments can't exceed 50 MB per message.", '单条消息的附件总大小不能超过 50 MB。'],
+    ['The folder "assets" exceeds the 20 file upload limit.', '文件夹“assets”超出 20 个文件的上传上限。'],
+    ['The folder "assets" exceeds the 50 MB upload limit.', '文件夹“assets”超出 50 MB 上传限制。'],
+    ['The folder "deep" is nested deeper than 5 levels.', '文件夹“deep”的嵌套层级超过 5 层。'],
+    [
+      'Direct upload limits: up to 10 files and 50 MB per message, or 20 files per folder.',
+      '直接上传限制：每条消息最多 10 个文件且总计 50 MB，或每个文件夹最多 20 个文件。'
+    ],
+    ['Found Claude Code, Cursor on this computer.', '在本机检测到 Claude Code, Cursor。'],
+    ['1 rule item from selected apps', '来自所选应用的 1 条规则'],
+    ['4 rule items from selected apps', '来自所选应用的 4 条规则'],
+    ['1 skill, MCP server, or tool from selected apps', '来自所选应用的 1 项技能、MCP 服务器与工具'],
+    ['6 skills, MCP servers, and tools from selected apps', '来自所选应用的 6 项技能、MCP 服务器与工具'],
+    ['3 recent local sessions from the last 30 days', '过去 30 天内的 3 个本地会话'],
+    ['5 items selected', '已选择 5 项'],
+    ['Imported 5 items into Antigravity.', '已将 5 项内容导入 Antigravity。'],
+    ['2 chats were already imported and were skipped.', '已有 2 个会话导入过，已自动跳过。'],
+    ['1 chat was already imported and was skipped.', '已有 1 个会话导入过，已自动跳过。'],
+    ['~/.cursor · 3 items ready to import', '~/.cursor · 3 项可导入'],
+    ['Plugins environment: This computer', '插件运行环境：本机'],
+    ['Plugins environment: dev-box (Offline)', '插件运行环境：dev-box（离线）'],
+    ['Take control of Chrome', '接管控制：Chrome'],
+    ['GitHub MCP blocked by organization policy', 'GitHub MCP 已被组织策略阻止'],
+    ['Reorder: Fix login bug', '调整顺序：Fix login bug'],
+    ['Sign in from the Account panel.', '请从 Account 面板登录。'],
+    ['Sign in to use Antigravity!', '登录后即可使用 Antigravity！']
+  ];
+
+  const dynamicNodes = dynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  const migrateYesBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['home-migrate-card-yes'] });
+  const migrateYesNode = { nodeType: 3, nodeValue: 'Yes', parentElement: migrateYesBtn };
+
+  const importSectionEl = mkEl({ tagName: 'DIV', closestMatchers: ['settings-import-section'] });
+  const importAppsNode = { nodeType: 3, nodeValue: 'Apps', parentElement: importSectionEl };
+
+  const mdTableModal = mkEl({ tagName: 'DIV', closestMatchers: ['markdown-table-modal'] });
+  const mdTableNode = { nodeType: 3, nodeValue: 'Table', parentElement: mdTableModal };
+
+  const queuedListEl = mkEl({ tagName: 'DIV', closestMatchers: ['queued-messages-list'] });
+  const queuedReorderNode = { nodeType: 3, nodeValue: 'Reorder', parentElement: queuedListEl };
+
+  const permSummaryEl = mkEl({ tagName: 'DIV', closestMatchers: ['permission-tool-summary'] });
+  const permDetailsNode = { nodeType: 3, nodeValue: 'Details', parentElement: permSummaryEl };
+
+  const permDetailsToggle = mkEl({ tagName: 'BUTTON', closestMatchers: ['permission-details-toggle'] });
+  const permCmdNode = { nodeType: 3, nodeValue: 'Command: npm test', parentElement: permDetailsToggle };
+
+  const rawArgsEl = mkEl({ tagName: 'DIV', closestMatchers: ['automation-raw-args'] });
+  const rawArgsNode = { nodeType: 3, nodeValue: 'Arguments', parentElement: rawArgsEl };
+  const rawRunsNode = { nodeType: 3, nodeValue: 'Runs', parentElement: rawArgsEl };
+
+  const thinkingContentEl = mkEl({ tagName: 'DIV', closestMatchers: ['thinking-collapsible-content'] });
+  const thinkingSourcesNode = { nodeType: 3, nodeValue: 'Sources', parentElement: thinkingContentEl };
+
+  const threadBadgeEl = mkEl({ tagName: 'SPAN', closestMatchers: ['sidebar-agent-thread-mention-badge'] });
+  const threadQueuedNode = { nodeType: 3, nodeValue: 'Queued', parentElement: threadBadgeEl };
+
+  const custOfflineEl = mkEl({ tagName: 'DIV', closestMatchers: ['customizations-offline-state'] });
+  const envOfflineNode = { nodeType: 3, nodeValue: 'dev-box is offline.', parentElement: custOfflineEl };
+  const envUnavailNode = { nodeType: 3, nodeValue: 'dev-box is unavailable.', parentElement: custOfflineEl };
+
+  const custSwitchBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['customizations-offline-switch-button'] });
+  const switchEnvNode = { nodeType: 3, nodeValue: 'Switch to Local', parentElement: custSwitchBtn };
+
+  const hooksBadgeEl = mkEl({ tagName: 'DIV', closestMatchers: ['customization-hooks-badge'] });
+  const hooksToolsNode = { nodeType: 3, nodeValue: 'Tools: Bash, Edit', parentElement: hooksBadgeEl };
+
+  const settingsTitleBar = mkEl({ tagName: 'SPAN', closestMatchers: ['settings-title-bar-text'] });
+  const settingsBarNode = { nodeType: 3, nodeValue: 'Settings - Appearance', parentElement: settingsTitleBar };
+
+  const openPanelBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['button'] });
+  const openPanelNode = { nodeType: 3, nodeValue: 'Open Account panel', parentElement: openPanelBtn };
+
+  const browserManageBtn = mkEl({ tagName: 'BUTTON', closestMatchers: ['browser-site-data-manage-button'] });
+  const browserManageNode = { nodeType: 3, nodeValue: 'Manage', parentElement: browserManageBtn };
+
+  const preservedInputs = [
+    'Yes',
+    'Apps',
+    'Table',
+    'Reorder',
+    'Details',
+    'Arguments',
+    'Runs',
+    'Sources',
+    'Queued',
+    'dev-box is offline.',
+    'Switch to Local',
+    'Tools: Bash, Edit',
+    'Command: npm test',
+    'Settings - Appearance',
+    'Open Account panel'
+  ];
+  const preservedNodes = preservedInputs.map((input) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  const h = runI18nHarness({
+    nodes: [
+      ...dynamicNodes,
+      migrateYesNode,
+      importAppsNode,
+      mdTableNode,
+      queuedReorderNode,
+      permDetailsNode,
+      permCmdNode,
+      rawArgsNode,
+      rawRunsNode,
+      thinkingSourcesNode,
+      threadQueuedNode,
+      envOfflineNode,
+      envUnavailNode,
+      switchEnvNode,
+      hooksToolsNode,
+      settingsBarNode,
+      openPanelNode,
+      browserManageNode,
+      ...preservedNodes
+    ]
+  });
+  try {
+    for (let i = 0; i < dynamicCases.length; i++) {
+      assert.equal(
+        dynamicNodes[i].nodeValue,
+        dynamicCases[i][1],
+        `2.41.1 dynamic mismatch for ${JSON.stringify(dynamicCases[i][0])}`
+      );
+    }
+    assert.equal(migrateYesNode.nodeValue, '是');
+    assert.equal(importAppsNode.nodeValue, '应用');
+    assert.equal(mdTableNode.nodeValue, '表格');
+    assert.equal(queuedReorderNode.nodeValue, '调整顺序');
+    assert.equal(permDetailsNode.nodeValue, '详情');
+    assert.equal(permCmdNode.nodeValue, '命令：npm test');
+    assert.equal(rawArgsNode.nodeValue, '参数');
+    assert.equal(rawRunsNode.nodeValue, '运行记录');
+    assert.equal(thinkingSourcesNode.nodeValue, '参考来源');
+    assert.equal(threadQueuedNode.nodeValue, '排队中');
+    assert.equal(envOfflineNode.nodeValue, 'dev-box 已离线。');
+    assert.equal(envUnavailNode.nodeValue, 'dev-box 不可用。');
+    assert.equal(switchEnvNode.nodeValue, '切换到 Local');
+    assert.equal(hooksToolsNode.nodeValue, '工具：Bash, Edit');
+    assert.equal(settingsBarNode.nodeValue, '系统设置 - 外观界面');
+    assert.equal(openPanelNode.nodeValue, '打开 Account 面板');
+    assert.equal(browserManageNode.nodeValue, '管理');
+
+    for (let i = 0; i < preservedInputs.length; i++) {
+      assert.equal(
+        preservedNodes[i].nodeValue,
+        preservedInputs[i],
+        `Unscoped 2.41.1 text must stay untranslated: ${preservedInputs[i]}`
+      );
+    }
   } finally {
     h.cleanup();
   }

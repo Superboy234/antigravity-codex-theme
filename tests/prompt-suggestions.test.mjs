@@ -3736,6 +3736,21 @@ test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-
   assert.equal(h.requests.length, 4, 'in-place Send<->Cancel attribute toggle must trigger prediction');
   h.window.__ag_on_prompt_suggestion(h.requests[3].reqId, { ok: true, completed: true, suggestion: '' });
 
+  // Official zh-CN Cancel (⌃C) aria-label fallback without data-testid
+  h.advanceTime(6000);
+  const zhCancelBtn = h.document.createElement('BUTTON');
+  zhCancelBtn.setAttribute('aria-label', '发送');
+  pane.composer.appendChild(zhCancelBtn);
+  h.advanceTime(300);
+  zhCancelBtn.setAttribute('aria-label', '取消 (⌃C)');
+  h.observers[0].trigger([{ type: 'attributes', attributeName: 'aria-label', target: zhCancelBtn, oldValue: '发送' }]);
+  zhCancelBtn.setAttribute('aria-label', '发送');
+  pane.assistantEl.textContent = '官方中文取消按钮原地切换后生成的新回复。';
+  h.observers[0].trigger([{ type: 'attributes', attributeName: 'aria-label', target: zhCancelBtn, oldValue: '取消 (⌃C)' }]);
+  h.advanceTime(50);
+  assert.equal(h.requests.length, 5, 'official zh-CN "取消 (⌃C)" aria-label toggle must trigger prediction');
+  h.window.__ag_on_prompt_suggestion(h.requests[4].reqId, { ok: true, completed: true, suggestion: '' });
+
   // 5) Continuous 100ms streaming mutations during React Fiber-only run are not starved past MAX_TICK_WAIT_MS (600ms)
   h.advanceTime(6000);
   let fiberStatus = 2;
@@ -3775,7 +3790,7 @@ test('frontend pre-warms on submit/generation and catches <280ms fast edges, in-
   pane.assistantEl.textContent = '流式 Fiber 会话最终输出完成。';
   h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
   h.advanceTime(300);
-  assert.equal(h.requests.length, 5, 'ending Fiber-only run must arm and issue suggestion request');
+  assert.equal(h.requests.length, 6, 'ending Fiber-only run must arm and issue suggestion request');
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });

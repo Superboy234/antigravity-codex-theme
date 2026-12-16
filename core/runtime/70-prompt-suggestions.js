@@ -60,7 +60,7 @@
       const OVERLAY_CLASS = 'ag-prompt-ghost-overlay';
       const HAS_SUGGESTION_ATTR = 'data-ag-has-suggestion';
       const CANCEL_BTN_SELECTOR =
-        '[data-testid="input-cancel-button"], [data-tooltip-id="input-send-button-cancel-tooltip"], [aria-label^="Cancel ("], [aria-label^="取消生成"]';
+        '[data-testid="input-cancel-button"], [data-tooltip-id="input-send-button-cancel-tooltip"], [aria-label^="Cancel ("], [aria-label^="取消生成"], [aria-label^="取消 ("]';
       const SIDE_CONTAINER_SELECTOR = '[data-testid="side-question-tab-content"]';
       const SIDE_COMPOSER_SELECTOR = '[data-testid="side-question-tab-composer"]';
       const SUBAGENT_CONTAINER_SELECTOR = '[data-media-drop-scope="subpane"]';
@@ -1807,7 +1807,7 @@
         const s = String(val);
         if (attrName === 'data-testid') return s === 'input-cancel-button';
         if (attrName === 'data-tooltip-id') return s === 'input-send-button-cancel-tooltip';
-        if (attrName === 'aria-label') return s.startsWith('Cancel (') || s.startsWith('取消生成');
+        if (attrName === 'aria-label') return s.startsWith('Cancel (') || s.startsWith('取消生成') || s.startsWith('取消 (');
         return false;
       }
 
